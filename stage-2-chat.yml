@@ -1,0 +1,4210 @@
+# KAGE AI — 2-BOSQICH: AI chat (Gemini + Room + sozlamalar)
+#
+# Bu fayl GitHub'da shu manzilga joylanadi:  .github/workflows/stage-2-chat.yml
+# Ishga tushirish: Actions -> "Stage 2 - AI chat" -> Run workflow.
+#
+# Nima qiladi:
+#   1. 1-bosqich loyihasi mavjudligini tekshiradi.
+#   2. Yangi va o'zgargan loyiha fayllarini yaratadi (mavjud fayllarni o'chirmaydi).
+#   3. Unit testlarni ishga tushiradi, Debug APK yig'adi, instrumented testlarni kompilyatsiya qiladi.
+#   4. FAQAT hammasi muvaffaqiyatli bo'lsa, o'zgarishlarni commit qiladi (buzilgan kod main'ga tushmaydi).
+#   5. APK va test hisobotlarini artifact sifatida yuklaydi.
+# .github/workflows ichidagi hech bir fayl o'zgartirilmaydi.
+# Faqat qo'lda (workflow_dispatch) ishga tushadi, shuning uchun o'zini takrorlovchi sikl yo'q.
+name: Stage 2 - AI chat
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "2-bosqich fayllari allaqachon bor bo'lsa ham qayta yozish"
+        type: boolean
+        default: false
+      run_instrumented:
+        description: "Emulyatorda instrumented testlarni ham ishga tushirish (sekin, 15-30 daqiqa)"
+        type: boolean
+        default: false
+
+# Faqat repozitoriya tarkibini commit qilish uchun kerak bo'lgan ruxsat.
+permissions:
+  contents: write
+
+concurrency:
+  group: stage-2-chat
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Yaratish, test va APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Kodni yuklash
+        uses: actions/checkout@v4
+
+      - name: 1. Mavjud loyihani tekshirish
+        id: check
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          fail() { echo "::error title=Loyihani tekshirish::$1"; exit 1; }
+          [ -f settings.gradle.kts ] || fail "settings.gradle.kts topilmadi. Avval 1-bosqichni bajaring."
+          [ -f build.gradle.kts ] || fail "build.gradle.kts topilmadi."
+          [ -f app/build.gradle.kts ] || fail "app/build.gradle.kts topilmadi."
+          [ -f app/src/main/AndroidManifest.xml ] || fail "AndroidManifest.xml topilmadi."
+          grep -q 'namespace = "com.kageai.app"' app/build.gradle.kts \
+            || fail "app/build.gradle.kts ichida namespace com.kageai.app emas."
+          [ -f app/src/main/java/com/kageai/app/MainActivity.kt ] || fail "MainActivity.kt topilmadi."
+          echo "1-bosqich loyihasi topildi."
+          if [ -f app/src/main/java/com/kageai/app/memory/KageDatabase.kt ] && [ "$FORCE" != "true" ]; then
+            echo "apply=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=2-bosqich::Fayllar allaqachon mavjud, yozish o'tkazib yuborildi (faqat build va test). Qayta yozish uchun 'force' ni yoqing."
+          else
+            echo "apply=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 2. Loyiha fayllarini yaratish
+        id: unpack
+        if: steps.check.outputs.apply == 'true'
+        run: |
+          set -e
+          note() {
+            if [ -e "$1" ]; then echo "YANGILANDI: $1"; else echo "YANGI:      $1"; fi
+            mkdir -p "$(dirname "$1")"
+          }
+          note "app/build.gradle.kts"
+          cat > "app/build.gradle.kts" <<'KAGE_EOF_1'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+              id("com.google.devtools.ksp")
+          }
+
+          android {
+              namespace = "com.kageai.app"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.kageai.app"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 2
+                  versionName = "0.2.0"
+
+                  testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+
+              buildFeatures {
+                  compose = true
+                  buildConfig = true
+              }
+          }
+
+          // Room sxemalarini JSON ko'rinishida saqlaydi (migratsiyalarni tekshirish uchun).
+          ksp {
+              arg("room.schemaLocation", "$projectDir/schemas")
+          }
+
+          dependencies {
+              val composeBom = platform("androidx.compose:compose-bom:2024.09.00")
+              implementation(composeBom)
+
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.activity:activity-compose:1.9.2")
+              implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.6")
+              implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.6")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.foundation:foundation")
+              implementation("androidx.compose.material3:material3")
+
+              implementation("androidx.room:room-runtime:2.6.1")
+              implementation("androidx.room:room-ktx:2.6.1")
+              ksp("androidx.room:room-compiler:2.6.1")
+
+              testImplementation("junit:junit:4.13.2")
+              testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
+              // JVM testlarida org.json to'liq ishlashi uchun (android.jar'da faqat stub bor)
+              testImplementation("org.json:json:20240303")
+
+              androidTestImplementation("androidx.test.ext:junit:1.2.1")
+              androidTestImplementation("androidx.test:runner:1.6.2")
+              androidTestImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
+          }
+          KAGE_EOF_1
+          note "app/src/androidTest/java/com/kageai/app/data/KeystoreApiKeyStoreTest.kt"
+          cat > "app/src/androidTest/java/com/kageai/app/data/KeystoreApiKeyStoreTest.kt" <<'KAGE_EOF_2'
+          package com.kageai.app.data
+
+          import androidx.test.platform.app.InstrumentationRegistry
+          import com.kageai.app.data.secure.KeystoreApiKeyStore
+          import org.junit.After
+          import org.junit.Assert.assertEquals
+          import org.junit.Assert.assertFalse
+          import org.junit.Assert.assertNull
+          import org.junit.Before
+          import org.junit.Test
+
+          class KeystoreApiKeyStoreTest {
+
+              private lateinit var store: KeystoreApiKeyStore
+              private val context = InstrumentationRegistry.getInstrumentation().targetContext
+
+              @Before
+              fun setUp() {
+                  store = KeystoreApiKeyStore(context)
+                  store.clear()
+              }
+
+              @After
+              fun tearDown() {
+                  store.clear()
+              }
+
+              @Test
+              fun saveAndReadBack() {
+                  store.save("AIzaSyInstrumentedKey123")
+                  assertEquals("AIzaSyInstrumentedKey123", store.get())
+              }
+
+              @Test
+              fun storedValueIsNotPlainText() {
+                  store.save("AIzaSyInstrumentedKey123")
+                  val prefs = context.getSharedPreferences("kage_secure_prefs", 0)
+                  val raw = prefs.getString("gemini_api_key_enc", "") ?: ""
+                  assertFalse(raw.contains("AIzaSyInstrumentedKey123"))
+              }
+
+              @Test
+              fun overwriteReplacesKey() {
+                  store.save("first-key-123456")
+                  store.save("second-key-654321")
+                  assertEquals("second-key-654321", store.get())
+              }
+
+              @Test
+              fun clearRemovesKey() {
+                  store.save("some-key-123456")
+                  store.clear()
+                  assertNull(store.get())
+              }
+
+              @Test
+              fun worksAgainAfterClear() {
+                  store.save("one-key-123456")
+                  store.clear()
+                  store.save("two-key-654321")
+                  assertEquals("two-key-654321", store.get())
+              }
+          }
+          KAGE_EOF_2
+          note "app/src/androidTest/java/com/kageai/app/memory/ChatDaoTest.kt"
+          cat > "app/src/androidTest/java/com/kageai/app/memory/ChatDaoTest.kt" <<'KAGE_EOF_3'
+          package com.kageai.app.memory
+
+          import android.content.Context
+          import androidx.room.Room
+          import androidx.test.platform.app.InstrumentationRegistry
+          import kotlinx.coroutines.flow.first
+          import kotlinx.coroutines.runBlocking
+          import org.junit.After
+          import org.junit.Assert.assertEquals
+          import org.junit.Assert.assertNull
+          import org.junit.Assert.assertTrue
+          import org.junit.Before
+          import org.junit.Test
+
+          class ChatDaoTest {
+
+              private lateinit var db: KageDatabase
+              private lateinit var dao: ChatDao
+
+              @Before
+              fun setUp() {
+                  val context: Context = InstrumentationRegistry.getInstrumentation().targetContext
+                  db = Room.inMemoryDatabaseBuilder(context, KageDatabase::class.java).build()
+                  dao = db.chatDao()
+              }
+
+              @After
+              fun tearDown() {
+                  db.close()
+              }
+
+              @Test
+              fun insertAndReadMessagesInOrder() = runBlocking {
+                  val id = dao.insertConversation(ConversationEntity(title = "T", createdAt = 1, updatedAt = 1))
+                  dao.insertMessage(MessageEntity(conversationId = id, role = "USER", content = "bir", createdAt = 1))
+                  dao.insertMessage(MessageEntity(conversationId = id, role = "MODEL", content = "ikki", createdAt = 2))
+
+                  val messages = dao.observeMessages(id).first()
+                  assertEquals(listOf("bir", "ikki"), messages.map { it.content })
+              }
+
+              @Test
+              fun deletingConversationCascadesToMessages() = runBlocking {
+                  val id = dao.insertConversation(ConversationEntity(title = "T", createdAt = 1, updatedAt = 1))
+                  dao.insertMessage(MessageEntity(conversationId = id, role = "USER", content = "x", createdAt = 1))
+
+                  dao.deleteConversation(id)
+
+                  assertNull(dao.getConversation(id))
+                  assertTrue(dao.getMessages(id).isEmpty())
+              }
+
+              @Test
+              fun conversationsSortedByUpdatedAtDescending() = runBlocking {
+                  val first = dao.insertConversation(ConversationEntity(title = "A", createdAt = 1, updatedAt = 1))
+                  val second = dao.insertConversation(ConversationEntity(title = "B", createdAt = 2, updatedAt = 2))
+                  dao.touchConversation(first, 10)
+
+                  assertEquals(listOf(first, second), dao.observeConversations().first().map { it.id })
+              }
+          }
+          KAGE_EOF_3
+          note "app/src/main/AndroidManifest.xml"
+          cat > "app/src/main/AndroidManifest.xml" <<'KAGE_EOF_4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+              <application
+                  android:name=".KageApp"
+                  android:allowBackup="false"
+                  android:icon="@drawable/ic_launcher"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.KageAi">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+              </application>
+
+          </manifest>
+          KAGE_EOF_4
+          note "app/src/main/java/com/kageai/app/KageApp.kt"
+          cat > "app/src/main/java/com/kageai/app/KageApp.kt" <<'KAGE_EOF_5'
+          package com.kageai.app
+
+          import android.app.Application
+          import com.kageai.app.di.AppContainer
+
+          class KageApp : Application() {
+
+              lateinit var container: AppContainer
+                  private set
+
+              override fun onCreate() {
+                  super.onCreate()
+                  container = AppContainer(this)
+              }
+          }
+          KAGE_EOF_5
+          note "app/src/main/java/com/kageai/app/MainActivity.kt"
+          cat > "app/src/main/java/com/kageai/app/MainActivity.kt" <<'KAGE_EOF_6'
+          package com.kageai.app
+
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.activity.viewModels
+          import com.kageai.app.presentation.chat.ChatViewModel
+          import com.kageai.app.presentation.history.HistoryViewModel
+          import com.kageai.app.presentation.home.HomeViewModel
+          import com.kageai.app.presentation.navigation.KageRoot
+          import com.kageai.app.presentation.settings.SettingsViewModel
+          import com.kageai.app.presentation.theme.KageTheme
+
+          class MainActivity : ComponentActivity() {
+
+              private val container get() = (application as KageApp).container
+
+              private val homeViewModel: HomeViewModel by viewModels { container.homeViewModelFactory() }
+              private val chatViewModel: ChatViewModel by viewModels { container.chatViewModelFactory() }
+              private val historyViewModel: HistoryViewModel by viewModels { container.historyViewModelFactory() }
+              private val settingsViewModel: SettingsViewModel by viewModels { container.settingsViewModelFactory() }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContent {
+                      KageTheme {
+                          KageRoot(
+                              homeViewModel = homeViewModel,
+                              chatViewModel = chatViewModel,
+                              historyViewModel = historyViewModel,
+                              settingsViewModel = settingsViewModel
+                          )
+                      }
+                  }
+              }
+          }
+          KAGE_EOF_6
+          note "app/src/main/java/com/kageai/app/ai/README.md"
+          cat > "app/src/main/java/com/kageai/app/ai/README.md" <<'KAGE_EOF_7'
+          # ai/ — AI dvigatellari
+
+          - `api/` — `AiProvider` interfeysi va umumiy tiplar (`AiError`, `AiOutcome`).
+          - `gemini/` — Gemini REST provayderi (2-bosqich, tayyor).
+
+          Keyingi: Groq/OpenRouter (`ai/groq`, `ai/openrouter`) va lokal dvigatel (7-bosqich).
+          KAGE_EOF_7
+          note "app/src/main/java/com/kageai/app/ai/api/AiProvider.kt"
+          cat > "app/src/main/java/com/kageai/app/ai/api/AiProvider.kt" <<'KAGE_EOF_8'
+          package com.kageai.app.ai.api
+
+          enum class AiRole { USER, MODEL }
+
+          data class AiMessage(
+              val role: AiRole,
+              val text: String
+          )
+
+          data class AiRequest(
+              val apiKey: String,
+              val model: String,
+              val messages: List<AiMessage>,
+              val systemPrompt: String? = null
+          )
+
+          /** AI bilan ishlashda bo'lishi mumkin bo'lgan xatolar (provayderdan mustaqil). */
+          sealed class AiError {
+              data object NoApiKey : AiError()
+              data object NoInternet : AiError()
+              data object Network : AiError()
+              data object Timeout : AiError()
+              data object InvalidKey : AiError()
+              data class PermissionDenied(val detail: String?) : AiError()
+              data object RateLimited : AiError()
+              data object ModelNotFound : AiError()
+              data object Blocked : AiError()
+              data object EmptyResponse : AiError()
+              data object BadResponse : AiError()
+              data class BadRequest(val detail: String?) : AiError()
+              data class Server(val code: Int) : AiError()
+              data class Unknown(val detail: String?) : AiError()
+
+              /** Qayta urinish ma'noli bo'lgan xatolar. */
+              fun isRetryable(): Boolean = when (this) {
+                  is NoInternet, is Network, is Timeout, is RateLimited, is Server -> true
+                  else -> false
+              }
+          }
+
+          sealed class AiOutcome<out T> {
+              data class Success<T>(val value: T) : AiOutcome<T>()
+              data class Failure(val error: AiError) : AiOutcome<Nothing>()
+          }
+
+          /** Bulutli yoki lokal AI dvigateli. Gemini birinchi, keyin Groq/OpenRouter qo'shiladi. */
+          interface AiProvider {
+              val id: String
+
+              suspend fun generate(request: AiRequest): AiOutcome<String>
+
+              /** Kalit va model ishlashini tekshiradi (generatsiya kvotasini sarflamaydi). */
+              suspend fun validate(apiKey: String, model: String): AiOutcome<Unit>
+          }
+          KAGE_EOF_8
+          note "app/src/main/java/com/kageai/app/ai/gemini/GeminiConfig.kt"
+          cat > "app/src/main/java/com/kageai/app/ai/gemini/GeminiConfig.kt" <<'KAGE_EOF_9'
+          package com.kageai.app.ai.gemini
+
+          object GeminiConfig {
+              /** Rasmiy REST manzili: POST {BASE_URL}/models/{model}:generateContent */
+              const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+
+              /**
+               * Bepul tarifda mavjud barqaror model (Google narx/modellar sahifasi bo'yicha tekshirilgan).
+               * Modellar vaqt o'tishi bilan almashadi, shuning uchun Sozlamalarda o'zgartirish mumkin.
+               */
+              const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
+
+              const val CONNECT_TIMEOUT_MS = 15_000
+              const val READ_TIMEOUT_MS = 60_000
+              const val MAX_RETRIES = 2
+              const val RETRY_DELAY_MS = 1_000L
+
+              private val MODEL_REGEX = Regex("^[A-Za-z0-9._-]{1,64}$")
+
+              /** "models/" prefiksini olib tashlaydi va nomni tekshiradi. Noto'g'ri bo'lsa null. */
+              fun normalizeModel(raw: String): String? {
+                  val name = raw.trim().removePrefix("models/")
+                  return if (MODEL_REGEX.matches(name)) name else null
+              }
+          }
+          KAGE_EOF_9
+          note "app/src/main/java/com/kageai/app/ai/gemini/GeminiJson.kt"
+          cat > "app/src/main/java/com/kageai/app/ai/gemini/GeminiJson.kt" <<'KAGE_EOF_10'
+          package com.kageai.app.ai.gemini
+
+          import com.kageai.app.ai.api.AiError
+          import com.kageai.app.ai.api.AiMessage
+          import com.kageai.app.ai.api.AiOutcome
+          import com.kageai.app.ai.api.AiRequest
+          import com.kageai.app.ai.api.AiRole
+          import org.json.JSONArray
+          import org.json.JSONException
+          import org.json.JSONObject
+
+          /** Gemini REST so'rov/javoblarini yig'ish va tahlil qilish (sof funksiyalar, testlanadi). */
+          object GeminiJson {
+
+              /**
+               * Ketma-ket bir xil rolli xabarlarni birlashtiradi, bo'sh xabarlarni tashlaydi
+               * va suhbat foydalanuvchi xabaridan boshlanishini ta'minlaydi.
+               */
+              fun mergeTurns(messages: List<AiMessage>): List<AiMessage> {
+                  val merged = ArrayList<AiMessage>()
+                  for (message in messages) {
+                      val text = message.text.trim()
+                      if (text.isEmpty()) continue
+                      val last = merged.lastOrNull()
+                      if (last != null && last.role == message.role) {
+                          merged[merged.size - 1] = AiMessage(last.role, last.text + "\n\n" + text)
+                      } else {
+                          merged.add(AiMessage(message.role, text))
+                      }
+                  }
+                  while (merged.isNotEmpty() && merged.first().role != AiRole.USER) {
+                      merged.removeAt(0)
+                  }
+                  return merged
+              }
+
+              fun buildGenerateBody(request: AiRequest): String {
+                  val contents = JSONArray()
+                  for (turn in mergeTurns(request.messages)) {
+                      val part = JSONObject().put("text", turn.text)
+                      val content = JSONObject()
+                          .put("role", if (turn.role == AiRole.USER) "user" else "model")
+                          .put("parts", JSONArray().put(part))
+                      contents.put(content)
+                  }
+                  val root = JSONObject().put("contents", contents)
+                  val system = request.systemPrompt
+                  if (!system.isNullOrBlank()) {
+                      val systemPart = JSONObject().put("text", system)
+                      root.put("system_instruction", JSONObject().put("parts", JSONArray().put(systemPart)))
+                  }
+                  return root.toString()
+              }
+
+              fun parseGenerateResponse(body: String): AiOutcome<String> {
+                  val root = try {
+                      JSONObject(body)
+                  } catch (e: JSONException) {
+                      return AiOutcome.Failure(AiError.BadResponse)
+                  }
+
+                  val candidates = root.optJSONArray("candidates")
+                  if (candidates == null || candidates.length() == 0) {
+                      val blockReason = root.optJSONObject("promptFeedback")?.optString("blockReason", "") ?: ""
+                      return if (blockReason.isNotEmpty()) {
+                          AiOutcome.Failure(AiError.Blocked)
+                      } else {
+                          AiOutcome.Failure(AiError.EmptyResponse)
+                      }
+                  }
+
+                  val candidate = candidates.optJSONObject(0) ?: return AiOutcome.Failure(AiError.BadResponse)
+                  val parts = candidate.optJSONObject("content")?.optJSONArray("parts")
+                  val builder = StringBuilder()
+                  if (parts != null) {
+                      for (i in 0 until parts.length()) {
+                          val part = parts.optJSONObject(i) ?: continue
+                          if (part.optBoolean("thought", false)) continue
+                          builder.append(part.optString("text", ""))
+                      }
+                  }
+
+                  val text = builder.toString().trim()
+                  if (text.isEmpty()) {
+                      val finish = candidate.optString("finishReason", "")
+                      return if (finish in BLOCKED_FINISH_REASONS) {
+                          AiOutcome.Failure(AiError.Blocked)
+                      } else {
+                          AiOutcome.Failure(AiError.EmptyResponse)
+                      }
+                  }
+                  return AiOutcome.Success(text)
+              }
+
+              fun mapHttpError(code: Int, body: String): AiError {
+                  var status: String? = null
+                  var message: String? = null
+                  try {
+                      val error = JSONObject(body).optJSONObject("error")
+                      if (error != null) {
+                          status = error.optString("status", "").ifEmpty { null }
+                          message = error.optString("message", "").ifEmpty { null }
+                      }
+                  } catch (e: JSONException) {
+                      // Javob JSON emas: faqat HTTP kodiga tayanamiz.
+                  }
+
+                  return when {
+                      code == 400 && (status == "API_KEY_INVALID" ||
+                          message?.contains("API key", ignoreCase = true) == true) -> AiError.InvalidKey
+                      code == 400 && status == "FAILED_PRECONDITION" -> AiError.PermissionDenied(message)
+                      code == 400 -> AiError.BadRequest(message)
+                      code == 401 -> AiError.InvalidKey
+                      code == 403 -> AiError.PermissionDenied(message)
+                      code == 404 -> AiError.ModelNotFound
+                      code == 429 -> AiError.RateLimited
+                      code in 500..599 -> AiError.Server(code)
+                      else -> AiError.Unknown("HTTP $code")
+                  }
+              }
+
+              private val BLOCKED_FINISH_REASONS = setOf(
+                  "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"
+              )
+          }
+          KAGE_EOF_10
+          note "app/src/main/java/com/kageai/app/ai/gemini/GeminiProvider.kt"
+          cat > "app/src/main/java/com/kageai/app/ai/gemini/GeminiProvider.kt" <<'KAGE_EOF_11'
+          package com.kageai.app.ai.gemini
+
+          import com.kageai.app.ai.api.AiError
+          import com.kageai.app.ai.api.AiOutcome
+          import com.kageai.app.ai.api.AiProvider
+          import com.kageai.app.ai.api.AiRequest
+          import kotlinx.coroutines.delay
+          import java.io.IOException
+          import java.net.ConnectException
+          import java.net.NoRouteToHostException
+          import java.net.SocketTimeoutException
+          import java.net.UnknownHostException
+
+          /**
+           * Gemini Developer API (REST, v1beta).
+           * Kalit faqat `x-goog-api-key` sarlavhasida yuboriladi; hech qayerga yozilmaydi (log yo'q).
+           */
+          class GeminiProvider(
+              private val transport: HttpTransport,
+              private val maxRetries: Int = GeminiConfig.MAX_RETRIES,
+              private val retryDelayMs: Long = GeminiConfig.RETRY_DELAY_MS
+          ) : AiProvider {
+
+              override val id: String = "gemini"
+
+              override suspend fun generate(request: AiRequest): AiOutcome<String> {
+                  if (request.apiKey.isBlank()) return AiOutcome.Failure(AiError.NoApiKey)
+                  val model = GeminiConfig.normalizeModel(request.model)
+                      ?: return AiOutcome.Failure(AiError.ModelNotFound)
+
+                  val url = "${GeminiConfig.BASE_URL}/models/$model:generateContent"
+                  val body = GeminiJson.buildGenerateBody(request)
+
+                  val raw = withRetry { call("POST", url, request.apiKey.trim(), body) }
+                  return when (raw) {
+                      is AiOutcome.Success -> GeminiJson.parseGenerateResponse(raw.value)
+                      is AiOutcome.Failure -> AiOutcome.Failure(raw.error)
+                  }
+              }
+
+              override suspend fun validate(apiKey: String, model: String): AiOutcome<Unit> {
+                  if (apiKey.isBlank()) return AiOutcome.Failure(AiError.NoApiKey)
+                  val name = GeminiConfig.normalizeModel(model)
+                      ?: return AiOutcome.Failure(AiError.ModelNotFound)
+
+                  val url = "${GeminiConfig.BASE_URL}/models/$name"
+                  val raw = withRetry { call("GET", url, apiKey.trim(), null) }
+                  return when (raw) {
+                      is AiOutcome.Success -> AiOutcome.Success(Unit)
+                      is AiOutcome.Failure -> AiOutcome.Failure(raw.error)
+                  }
+              }
+
+              private suspend fun call(
+                  method: String,
+                  url: String,
+                  apiKey: String,
+                  body: String?
+              ): AiOutcome<String> {
+                  val headers = mapOf(
+                      "x-goog-api-key" to apiKey,
+                      "Content-Type" to "application/json"
+                  )
+                  return try {
+                      val result = transport.execute(method, url, headers, body)
+                      if (result.code in 200..299) {
+                          AiOutcome.Success(result.body)
+                      } else {
+                          AiOutcome.Failure(GeminiJson.mapHttpError(result.code, result.body))
+                      }
+                  } catch (e: SocketTimeoutException) {
+                      AiOutcome.Failure(AiError.Timeout)
+                  } catch (e: UnknownHostException) {
+                      AiOutcome.Failure(AiError.NoInternet)
+                  } catch (e: ConnectException) {
+                      AiOutcome.Failure(AiError.NoInternet)
+                  } catch (e: NoRouteToHostException) {
+                      AiOutcome.Failure(AiError.NoInternet)
+                  } catch (e: IOException) {
+                      AiOutcome.Failure(AiError.Network)
+                  }
+              }
+
+              private suspend fun <T> withRetry(block: suspend () -> AiOutcome<T>): AiOutcome<T> {
+                  var outcome = block()
+                  var attempt = 0
+                  while (outcome is AiOutcome.Failure && outcome.error.isRetryable() && attempt < maxRetries) {
+                      attempt++
+                      delay(retryDelayMs * attempt)
+                      outcome = block()
+                  }
+                  return outcome
+              }
+          }
+          KAGE_EOF_11
+          note "app/src/main/java/com/kageai/app/ai/gemini/HttpTransport.kt"
+          cat > "app/src/main/java/com/kageai/app/ai/gemini/HttpTransport.kt" <<'KAGE_EOF_12'
+          package com.kageai.app.ai.gemini
+
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.withContext
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          data class HttpResult(val code: Int, val body: String)
+
+          /** HTTP qatlamini almashtirish (va testlarda soxtalashtirish) uchun interfeys. */
+          interface HttpTransport {
+              suspend fun execute(
+                  method: String,
+                  url: String,
+                  headers: Map<String, String>,
+                  body: String?
+              ): HttpResult
+          }
+
+          class HttpUrlConnectionTransport(
+              private val connectTimeoutMs: Int = GeminiConfig.CONNECT_TIMEOUT_MS,
+              private val readTimeoutMs: Int = GeminiConfig.READ_TIMEOUT_MS
+          ) : HttpTransport {
+
+              override suspend fun execute(
+                  method: String,
+                  url: String,
+                  headers: Map<String, String>,
+                  body: String?
+              ): HttpResult = withContext(Dispatchers.IO) {
+                  val connection = URL(url).openConnection() as HttpURLConnection
+                  try {
+                      connection.requestMethod = method
+                      connection.connectTimeout = connectTimeoutMs
+                      connection.readTimeout = readTimeoutMs
+                      connection.instanceFollowRedirects = false
+                      for ((name, value) in headers) {
+                          connection.setRequestProperty(name, value)
+                      }
+                      if (body != null) {
+                          connection.doOutput = true
+                          connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                      }
+                      val code = connection.responseCode
+                      val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+                      val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                      HttpResult(code, text)
+                  } finally {
+                      connection.disconnect()
+                  }
+              }
+          }
+          KAGE_EOF_12
+          note "app/src/main/java/com/kageai/app/data/network/AndroidNetworkChecker.kt"
+          cat > "app/src/main/java/com/kageai/app/data/network/AndroidNetworkChecker.kt" <<'KAGE_EOF_13'
+          package com.kageai.app.data.network
+
+          import android.content.Context
+          import android.net.ConnectivityManager
+          import android.net.NetworkCapabilities
+          import com.kageai.app.domain.repository.NetworkChecker
+
+          class AndroidNetworkChecker(context: Context) : NetworkChecker {
+
+              private val manager =
+                  context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
+              override fun isOnline(): Boolean {
+                  val network = manager.activeNetwork ?: return false
+                  val capabilities = manager.getNetworkCapabilities(network) ?: return false
+                  return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+              }
+          }
+          KAGE_EOF_13
+          note "app/src/main/java/com/kageai/app/data/repository/AiRepositoryImpl.kt"
+          cat > "app/src/main/java/com/kageai/app/data/repository/AiRepositoryImpl.kt" <<'KAGE_EOF_14'
+          package com.kageai.app.data.repository
+
+          import com.kageai.app.ai.api.AiError
+          import com.kageai.app.ai.api.AiMessage
+          import com.kageai.app.ai.api.AiOutcome
+          import com.kageai.app.ai.api.AiProvider
+          import com.kageai.app.ai.api.AiRequest
+          import com.kageai.app.ai.api.AiRole
+          import com.kageai.app.domain.model.Message
+          import com.kageai.app.domain.model.Role
+          import com.kageai.app.domain.repository.AiRepository
+          import com.kageai.app.domain.repository.ApiKeyStore
+          import com.kageai.app.domain.repository.ModelStore
+          import com.kageai.app.domain.repository.NetworkChecker
+
+          class AiRepositoryImpl(
+              private val provider: AiProvider,
+              private val keyStore: ApiKeyStore,
+              private val modelStore: ModelStore,
+              private val network: NetworkChecker,
+              private val systemPrompt: String = DEFAULT_SYSTEM_PROMPT
+          ) : AiRepository {
+
+              override suspend fun generateReply(history: List<Message>): AiOutcome<String> {
+                  val key = keyStore.get()
+                  if (key.isNullOrBlank()) return AiOutcome.Failure(AiError.NoApiKey)
+                  if (!network.isOnline()) return AiOutcome.Failure(AiError.NoInternet)
+
+                  val messages = history.map {
+                      AiMessage(if (it.role == Role.USER) AiRole.USER else AiRole.MODEL, it.content)
+                  }
+                  return provider.generate(
+                      AiRequest(
+                          apiKey = key,
+                          model = modelStore.get(),
+                          messages = messages,
+                          systemPrompt = systemPrompt
+                      )
+                  )
+              }
+
+              override suspend fun validateKey(apiKey: String): AiOutcome<Unit> {
+                  if (apiKey.isBlank()) return AiOutcome.Failure(AiError.NoApiKey)
+                  if (!network.isOnline()) return AiOutcome.Failure(AiError.NoInternet)
+                  return provider.validate(apiKey.trim(), modelStore.get())
+              }
+
+              companion object {
+                  const val DEFAULT_SYSTEM_PROMPT =
+                      "Sen KAGE AI — do'stona virtual yordamchisan. " +
+                          "Foydalanuvchi qaysi tilda yozsa, shu tilda javob ber (asosan o'zbek tilida). " +
+                          "Javoblarni aniq va qisqa yoz."
+              }
+          }
+          KAGE_EOF_14
+          note "app/src/main/java/com/kageai/app/data/repository/ChatRepositoryImpl.kt"
+          cat > "app/src/main/java/com/kageai/app/data/repository/ChatRepositoryImpl.kt" <<'KAGE_EOF_15'
+          package com.kageai.app.data.repository
+
+          import com.kageai.app.domain.model.Conversation
+          import com.kageai.app.domain.model.Message
+          import com.kageai.app.domain.model.Role
+          import com.kageai.app.domain.repository.ChatRepository
+          import com.kageai.app.memory.ChatDao
+          import com.kageai.app.memory.ConversationEntity
+          import com.kageai.app.memory.MessageEntity
+          import kotlinx.coroutines.flow.Flow
+          import kotlinx.coroutines.flow.map
+
+          class ChatRepositoryImpl(
+              private val dao: ChatDao,
+              private val now: () -> Long = { System.currentTimeMillis() }
+          ) : ChatRepository {
+
+              override fun observeConversations(): Flow<List<Conversation>> =
+                  dao.observeConversations().map { list -> list.map { it.toDomain() } }
+
+              override fun observeMessages(conversationId: Long): Flow<List<Message>> =
+                  dao.observeMessages(conversationId).map { list -> list.map { it.toDomain() } }
+
+              override suspend fun getMessages(conversationId: Long): List<Message> =
+                  dao.getMessages(conversationId).map { it.toDomain() }
+
+              override suspend fun conversationExists(conversationId: Long): Boolean =
+                  dao.getConversation(conversationId) != null
+
+              override suspend fun createConversation(title: String): Long {
+                  val time = now()
+                  return dao.insertConversation(
+                      ConversationEntity(title = title, createdAt = time, updatedAt = time)
+                  )
+              }
+
+              override suspend fun addMessage(conversationId: Long, role: Role, content: String): Long {
+                  val time = now()
+                  val id = dao.insertMessage(
+                      MessageEntity(
+                          conversationId = conversationId,
+                          role = role.name,
+                          content = content,
+                          createdAt = time
+                      )
+                  )
+                  dao.touchConversation(conversationId, time)
+                  return id
+              }
+
+              override suspend fun deleteConversation(conversationId: Long) {
+                  dao.deleteConversation(conversationId)
+              }
+          }
+
+          private fun ConversationEntity.toDomain() = Conversation(
+              id = id,
+              title = title,
+              createdAt = createdAt,
+              updatedAt = updatedAt
+          )
+
+          private fun MessageEntity.toDomain() = Message(
+              id = id,
+              conversationId = conversationId,
+              role = runCatching { Role.valueOf(role) }.getOrDefault(Role.USER),
+              content = content,
+              createdAt = createdAt
+          )
+          KAGE_EOF_15
+          note "app/src/main/java/com/kageai/app/data/secure/KeystoreApiKeyStore.kt"
+          cat > "app/src/main/java/com/kageai/app/data/secure/KeystoreApiKeyStore.kt" <<'KAGE_EOF_16'
+          package com.kageai.app.data.secure
+
+          import android.content.Context
+          import android.security.keystore.KeyGenParameterSpec
+          import android.security.keystore.KeyProperties
+          import android.util.Base64
+          import com.kageai.app.domain.repository.ApiKeyStore
+          import java.security.KeyStore
+          import javax.crypto.Cipher
+          import javax.crypto.KeyGenerator
+          import javax.crypto.SecretKey
+          import javax.crypto.spec.GCMParameterSpec
+
+          /**
+           * API kalitni AES-256-GCM bilan shifrlab saqlaydi.
+           * Shifrlash kaliti Android Keystore ichida turadi; SharedPreferences'da faqat shifrlangan matn bor.
+           * Kalit hech qachon log'ga yozilmaydi.
+           */
+          class KeystoreApiKeyStore(context: Context) : ApiKeyStore {
+
+              private val prefs = context.applicationContext
+                  .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+              @Synchronized
+              override fun get(): String? {
+                  val stored = prefs.getString(PREF_KEY, null) ?: return null
+                  return try {
+                      val parts = stored.split(SEPARATOR)
+                      if (parts.size != 2) throw IllegalStateException("format")
+                      val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+                      val encrypted = Base64.decode(parts[1], Base64.NO_WRAP)
+                      val cipher = Cipher.getInstance(TRANSFORMATION)
+                      cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(TAG_BITS, iv))
+                      String(cipher.doFinal(encrypted), Charsets.UTF_8)
+                  } catch (e: Exception) {
+                      // Keystore kaliti yo'qolgan yoki ma'lumot buzilgan: eski yozuvni tozalaymiz.
+                      prefs.edit().remove(PREF_KEY).commit()
+                      null
+                  }
+              }
+
+              @Synchronized
+              override fun save(key: String) {
+                  val cipher = Cipher.getInstance(TRANSFORMATION)
+                  cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+                  val encrypted = cipher.doFinal(key.toByteArray(Charsets.UTF_8))
+                  val value = Base64.encodeToString(cipher.iv, Base64.NO_WRAP) +
+                      SEPARATOR + Base64.encodeToString(encrypted, Base64.NO_WRAP)
+                  prefs.edit().putString(PREF_KEY, value).commit()
+              }
+
+              @Synchronized
+              override fun clear() {
+                  prefs.edit().remove(PREF_KEY).commit()
+                  try {
+                      val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE)
+                      keyStore.load(null)
+                      if (keyStore.containsAlias(KEY_ALIAS)) keyStore.deleteEntry(KEY_ALIAS)
+                  } catch (e: Exception) {
+                      // Kalit allaqachon yo'q yoki Keystore javob bermadi: shifrlangan matn o'chirilgan.
+                  }
+              }
+
+              private fun getOrCreateKey(): SecretKey {
+                  val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE)
+                  keyStore.load(null)
+                  val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+                  if (existing != null) return existing
+
+                  val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+                  generator.init(
+                      KeyGenParameterSpec.Builder(
+                          KEY_ALIAS,
+                          KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                      )
+                          .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                          .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                          .setKeySize(256)
+                          .build()
+                  )
+                  return generator.generateKey()
+              }
+
+              private companion object {
+                  const val ANDROID_KEYSTORE = "AndroidKeyStore"
+                  const val KEY_ALIAS = "kage_ai_api_key_v1"
+                  const val TRANSFORMATION = "AES/GCM/NoPadding"
+                  const val TAG_BITS = 128
+                  const val PREFS_NAME = "kage_secure_prefs"
+                  const val PREF_KEY = "gemini_api_key_enc"
+                  const val SEPARATOR = ":"
+              }
+          }
+          KAGE_EOF_16
+          note "app/src/main/java/com/kageai/app/data/settings/PrefsModelStore.kt"
+          cat > "app/src/main/java/com/kageai/app/data/settings/PrefsModelStore.kt" <<'KAGE_EOF_17'
+          package com.kageai.app.data.settings
+
+          import android.content.Context
+          import com.kageai.app.ai.gemini.GeminiConfig
+          import com.kageai.app.domain.repository.ModelStore
+
+          class PrefsModelStore(context: Context) : ModelStore {
+
+              private val prefs = context.applicationContext
+                  .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+              override fun get(): String =
+                  prefs.getString(PREF_MODEL, null)?.takeIf { it.isNotBlank() } ?: GeminiConfig.DEFAULT_MODEL
+
+              override fun set(model: String) {
+                  prefs.edit().putString(PREF_MODEL, model).apply()
+              }
+
+              override fun reset() {
+                  prefs.edit().remove(PREF_MODEL).apply()
+              }
+
+              private companion object {
+                  const val PREFS_NAME = "kage_settings"
+                  const val PREF_MODEL = "gemini_model"
+              }
+          }
+          KAGE_EOF_17
+          note "app/src/main/java/com/kageai/app/di/AppContainer.kt"
+          cat > "app/src/main/java/com/kageai/app/di/AppContainer.kt" <<'KAGE_EOF_18'
+          package com.kageai.app.di
+
+          import android.content.Context
+          import com.kageai.app.ai.api.AiProvider
+          import com.kageai.app.ai.gemini.GeminiProvider
+          import com.kageai.app.ai.gemini.HttpUrlConnectionTransport
+          import com.kageai.app.data.network.AndroidNetworkChecker
+          import com.kageai.app.data.repository.AiRepositoryImpl
+          import com.kageai.app.data.repository.AppInfoRepositoryImpl
+          import com.kageai.app.data.repository.ChatRepositoryImpl
+          import com.kageai.app.data.secure.KeystoreApiKeyStore
+          import com.kageai.app.data.settings.PrefsModelStore
+          import com.kageai.app.domain.repository.AiRepository
+          import com.kageai.app.domain.repository.ApiKeyStore
+          import com.kageai.app.domain.repository.AppInfoRepository
+          import com.kageai.app.domain.repository.ChatRepository
+          import com.kageai.app.domain.repository.ModelStore
+          import com.kageai.app.domain.repository.NetworkChecker
+          import com.kageai.app.domain.usecase.AddUserMessageUseCase
+          import com.kageai.app.domain.usecase.DeleteApiKeyUseCase
+          import com.kageai.app.domain.usecase.DeleteConversationUseCase
+          import com.kageai.app.domain.usecase.GetAppStatusUseCase
+          import com.kageai.app.domain.usecase.GetKeyStatusUseCase
+          import com.kageai.app.domain.usecase.GetModelUseCase
+          import com.kageai.app.domain.usecase.ObserveConversationsUseCase
+          import com.kageai.app.domain.usecase.ObserveMessagesUseCase
+          import com.kageai.app.domain.usecase.RequestAiReplyUseCase
+          import com.kageai.app.domain.usecase.SaveApiKeyUseCase
+          import com.kageai.app.domain.usecase.SaveModelUseCase
+          import com.kageai.app.domain.usecase.ValidateStoredKeyUseCase
+          import com.kageai.app.memory.KageDatabase
+          import com.kageai.app.presentation.chat.ChatViewModel
+          import com.kageai.app.presentation.common.SimpleViewModelFactory
+          import com.kageai.app.presentation.history.HistoryViewModel
+          import com.kageai.app.presentation.home.HomeViewModelFactory
+          import com.kageai.app.presentation.settings.SettingsViewModel
+
+          /**
+           * Qo'lda yozilgan oddiy DI konteyner.
+           * Og'ir obyektlar (baza, Keystore) birinchi marta kerak bo'lganda yaratiladi.
+           */
+          class AppContainer(context: Context) {
+
+              private val appContext = context.applicationContext
+
+              // --- infratuzilma ---
+              private val database: KageDatabase by lazy { KageDatabase.create(appContext) }
+              private val chatRepository: ChatRepository by lazy { ChatRepositoryImpl(database.chatDao()) }
+              private val apiKeyStore: ApiKeyStore by lazy { KeystoreApiKeyStore(appContext) }
+              private val modelStore: ModelStore by lazy { PrefsModelStore(appContext) }
+              private val networkChecker: NetworkChecker by lazy { AndroidNetworkChecker(appContext) }
+              private val aiProvider: AiProvider by lazy { GeminiProvider(HttpUrlConnectionTransport()) }
+              private val aiRepository: AiRepository by lazy {
+                  AiRepositoryImpl(aiProvider, apiKeyStore, modelStore, networkChecker)
+              }
+              private val appInfoRepository: AppInfoRepository = AppInfoRepositoryImpl()
+
+              // --- use-case'lar ---
+              private val getAppStatusUseCase = GetAppStatusUseCase(appInfoRepository)
+
+              // --- ViewModel factory'lar ---
+              fun homeViewModelFactory(): HomeViewModelFactory = HomeViewModelFactory(getAppStatusUseCase)
+
+              fun chatViewModelFactory() = SimpleViewModelFactory {
+                  ChatViewModel(
+                      observeMessages = ObserveMessagesUseCase(chatRepository),
+                      addUserMessage = AddUserMessageUseCase(chatRepository),
+                      requestAiReply = RequestAiReplyUseCase(chatRepository, aiRepository)
+                  )
+              }
+
+              fun historyViewModelFactory() = SimpleViewModelFactory {
+                  HistoryViewModel(
+                      observeConversations = ObserveConversationsUseCase(chatRepository),
+                      deleteConversation = DeleteConversationUseCase(chatRepository)
+                  )
+              }
+
+              fun settingsViewModelFactory() = SimpleViewModelFactory {
+                  SettingsViewModel(
+                      getKeyStatus = GetKeyStatusUseCase(apiKeyStore),
+                      saveApiKey = SaveApiKeyUseCase(apiKeyStore, aiRepository),
+                      validateStoredKey = ValidateStoredKeyUseCase(apiKeyStore, aiRepository),
+                      deleteApiKey = DeleteApiKeyUseCase(apiKeyStore),
+                      getModel = GetModelUseCase(modelStore),
+                      saveModel = SaveModelUseCase(modelStore)
+                  )
+              }
+          }
+          KAGE_EOF_18
+          note "app/src/main/java/com/kageai/app/domain/chat/ContextWindow.kt"
+          cat > "app/src/main/java/com/kageai/app/domain/chat/ContextWindow.kt" <<'KAGE_EOF_19'
+          package com.kageai.app.domain.chat
+
+          import com.kageai.app.domain.model.Message
+          import com.kageai.app.domain.model.Role
+
+          /**
+           * AI'ga yuboriladigan kontekst hajmini cheklaydi:
+           * oxirgi xabarlardan boshlab, ko'pi bilan [maxMessages] ta va ~[maxChars] belgigacha.
+           */
+          object ContextWindow {
+              const val MAX_MESSAGES = 20
+              const val MAX_CHARS = 12_000
+
+              fun select(
+                  history: List<Message>,
+                  maxMessages: Int = MAX_MESSAGES,
+                  maxChars: Int = MAX_CHARS
+              ): List<Message> {
+                  val picked = ArrayList<Message>()
+                  var chars = 0
+                  for (message in history.asReversed()) {
+                      if (picked.size >= maxMessages) break
+                      val next = chars + message.content.length
+                      // Eng oxirgi xabar har doim kiradi, qolganlari limitga qarab.
+                      if (picked.isNotEmpty() && next > maxChars) break
+                      picked.add(message)
+                      chars = next
+                  }
+                  picked.reverse()
+                  // Suhbat foydalanuvchi xabaridan boshlansin.
+                  while (picked.isNotEmpty() && picked.first().role != Role.USER) {
+                      picked.removeAt(0)
+                  }
+                  return picked
+              }
+          }
+          KAGE_EOF_19
+          note "app/src/main/java/com/kageai/app/domain/model/Conversation.kt"
+          cat > "app/src/main/java/com/kageai/app/domain/model/Conversation.kt" <<'KAGE_EOF_20'
+          package com.kageai.app.domain.model
+
+          data class Conversation(
+              val id: Long,
+              val title: String,
+              val createdAt: Long,
+              val updatedAt: Long
+          )
+          KAGE_EOF_20
+          note "app/src/main/java/com/kageai/app/domain/model/Message.kt"
+          cat > "app/src/main/java/com/kageai/app/domain/model/Message.kt" <<'KAGE_EOF_21'
+          package com.kageai.app.domain.model
+
+          enum class Role { USER, MODEL }
+
+          data class Message(
+              val id: Long,
+              val conversationId: Long,
+              val role: Role,
+              val content: String,
+              val createdAt: Long
+          )
+          KAGE_EOF_21
+          note "app/src/main/java/com/kageai/app/domain/repository/AiRepository.kt"
+          cat > "app/src/main/java/com/kageai/app/domain/repository/AiRepository.kt" <<'KAGE_EOF_22'
+          package com.kageai.app.domain.repository
+
+          import com.kageai.app.ai.api.AiOutcome
+          import com.kageai.app.domain.model.Message
+
+          interface AiRepository {
+              /** Berilgan (allaqachon cheklangan) tarix asosida AI javobini oladi. */
+              suspend fun generateReply(history: List<Message>): AiOutcome<String>
+
+              /** Berilgan kalit va joriy model ishlashini tekshiradi. */
+              suspend fun validateKey(apiKey: String): AiOutcome<Unit>
+          }
+          KAGE_EOF_22
+          note "app/src/main/java/com/kageai/app/domain/repository/ApiKeyStore.kt"
+          cat > "app/src/main/java/com/kageai/app/domain/repository/ApiKeyStore.kt" <<'KAGE_EOF_23'
+          package com.kageai.app.domain.repository
+
+          /** API kalitni qurilmada xavfsiz saqlash. */
+          interface ApiKeyStore {
+              fun get(): String?
+              fun save(key: String)
+              fun clear()
+          }
+          KAGE_EOF_23
+          note "app/src/main/java/com/kageai/app/domain/repository/ChatRepository.kt"
+          cat > "app/src/main/java/com/kageai/app/domain/repository/ChatRepository.kt" <<'KAGE_EOF_24'
+          package com.kageai.app.domain.repository
+
+          import com.kageai.app.domain.model.Conversation
+          import com.kageai.app.domain.model.Message
+          import com.kageai.app.domain.model.Role
+          import kotlinx.coroutines.flow.Flow
+
+          interface ChatRepository {
+              fun observeConversations(): Flow<List<Conversation>>
+              fun observeMessages(conversationId: Long): Flow<List<Message>>
+              suspend fun getMessages(conversationId: Long): List<Message>
+              suspend fun conversationExists(conversationId: Long): Boolean
+              suspend fun createConversation(title: String): Long
+              suspend fun addMessage(conversationId: Long, role: Role, content: String): Long
+              suspend fun deleteConversation(conversationId: Long)
+          }
+          KAGE_EOF_24
+          note "app/src/main/java/com/kageai/app/domain/repository/ModelStore.kt"
+          cat > "app/src/main/java/com/kageai/app/domain/repository/ModelStore.kt" <<'KAGE_EOF_25'
+          package com.kageai.app.domain.repository
+
+          interface ModelStore {
+              fun get(): String
+              fun set(model: String)
+              fun reset()
+          }
+          KAGE_EOF_25
+          note "app/src/main/java/com/kageai/app/domain/repository/NetworkChecker.kt"
+          cat > "app/src/main/java/com/kageai/app/domain/repository/NetworkChecker.kt" <<'KAGE_EOF_26'
+          package com.kageai.app.domain.repository
+
+          interface NetworkChecker {
+              fun isOnline(): Boolean
+          }
+          KAGE_EOF_26
+          note "app/src/main/java/com/kageai/app/domain/usecase/ChatUseCases.kt"
+          cat > "app/src/main/java/com/kageai/app/domain/usecase/ChatUseCases.kt" <<'KAGE_EOF_27'
+          package com.kageai.app.domain.usecase
+
+          import com.kageai.app.ai.api.AiError
+          import com.kageai.app.ai.api.AiOutcome
+          import com.kageai.app.domain.chat.ContextWindow
+          import com.kageai.app.domain.model.Conversation
+          import com.kageai.app.domain.model.Message
+          import com.kageai.app.domain.model.Role
+          import com.kageai.app.domain.repository.AiRepository
+          import com.kageai.app.domain.repository.ChatRepository
+          import kotlinx.coroutines.flow.Flow
+
+          class ObserveConversationsUseCase(private val chat: ChatRepository) {
+              operator fun invoke(): Flow<List<Conversation>> = chat.observeConversations()
+          }
+
+          class ObserveMessagesUseCase(private val chat: ChatRepository) {
+              operator fun invoke(conversationId: Long): Flow<List<Message>> =
+                  chat.observeMessages(conversationId)
+          }
+
+          class DeleteConversationUseCase(private val chat: ChatRepository) {
+              suspend operator fun invoke(conversationId: Long) = chat.deleteConversation(conversationId)
+          }
+
+          /**
+           * Foydalanuvchi xabarini saqlaydi. Suhbat yo'q (yoki o'chirilgan) bo'lsa, yangisini yaratadi.
+           * Suhbat identifikatorini qaytaradi.
+           */
+          class AddUserMessageUseCase(private val chat: ChatRepository) {
+
+              suspend operator fun invoke(conversationId: Long?, text: String): Long {
+                  val clean = text.trim()
+                  require(clean.isNotEmpty()) { "Xabar bo'sh bo'lmasligi kerak" }
+
+                  val id = if (conversationId != null && chat.conversationExists(conversationId)) {
+                      conversationId
+                  } else {
+                      chat.createConversation(titleFrom(clean))
+                  }
+                  chat.addMessage(id, Role.USER, clean)
+                  return id
+              }
+
+              companion object {
+                  const val MAX_TITLE_CHARS = 40
+
+                  fun titleFrom(text: String): String {
+                      val oneLine = text.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty()
+                          .trim().replace(Regex("\\s+"), " ")
+                      return if (oneLine.length > MAX_TITLE_CHARS) {
+                          oneLine.take(MAX_TITLE_CHARS).trimEnd() + "…"
+                      } else {
+                          oneLine
+                      }
+                  }
+              }
+          }
+
+          /**
+           * Suhbatning oxirgi foydalanuvchi xabari uchun AI javobini oladi va saqlaydi.
+           * Faqat cheklangan kontekst (ContextWindow) AI'ga yuboriladi.
+           */
+          class RequestAiReplyUseCase(
+              private val chat: ChatRepository,
+              private val ai: AiRepository
+          ) {
+              suspend operator fun invoke(conversationId: Long): AiOutcome<Unit> {
+                  val history = chat.getMessages(conversationId)
+                  if (history.isEmpty() || history.last().role != Role.USER) {
+                      return AiOutcome.Failure(AiError.Unknown("Javob so'raladigan xabar yo'q"))
+                  }
+
+                  val context = ContextWindow.select(history)
+                  return when (val result = ai.generateReply(context)) {
+                      is AiOutcome.Success -> {
+                          // Javob kutilayotganda suhbat o'chirilgan bo'lishi mumkin.
+                          if (chat.conversationExists(conversationId)) {
+                              chat.addMessage(conversationId, Role.MODEL, result.value)
+                          }
+                          AiOutcome.Success(Unit)
+                      }
+                      is AiOutcome.Failure -> AiOutcome.Failure(result.error)
+                  }
+              }
+          }
+          KAGE_EOF_27
+          note "app/src/main/java/com/kageai/app/domain/usecase/SettingsUseCases.kt"
+          cat > "app/src/main/java/com/kageai/app/domain/usecase/SettingsUseCases.kt" <<'KAGE_EOF_28'
+          package com.kageai.app.domain.usecase
+
+          import com.kageai.app.ai.api.AiError
+          import com.kageai.app.ai.api.AiOutcome
+          import com.kageai.app.domain.repository.AiRepository
+          import com.kageai.app.domain.repository.ApiKeyStore
+          import com.kageai.app.domain.repository.ModelStore
+
+          sealed class KeyStatus {
+              data object Missing : KeyStatus()
+              data class Saved(val masked: String) : KeyStatus()
+          }
+
+          fun maskKey(key: String): String =
+              if (key.length <= 8) "••••" else key.take(4) + "••••" + key.takeLast(4)
+
+          class GetKeyStatusUseCase(private val store: ApiKeyStore) {
+              operator fun invoke(): KeyStatus {
+                  val key = store.get()
+                  return if (key.isNullOrBlank()) KeyStatus.Missing else KeyStatus.Saved(maskKey(key))
+              }
+          }
+
+          /** Kalitni avval tekshiradi; faqat ishlasa saqlaydi. */
+          class SaveApiKeyUseCase(
+              private val store: ApiKeyStore,
+              private val ai: AiRepository
+          ) {
+              suspend operator fun invoke(rawKey: String): AiOutcome<Unit> {
+                  val key = rawKey.trim()
+                  if (key.isEmpty()) return AiOutcome.Failure(AiError.NoApiKey)
+                  val result = ai.validateKey(key)
+                  if (result is AiOutcome.Success) store.save(key)
+                  return result
+              }
+          }
+
+          class ValidateStoredKeyUseCase(
+              private val store: ApiKeyStore,
+              private val ai: AiRepository
+          ) {
+              suspend operator fun invoke(): AiOutcome<Unit> {
+                  val key = store.get()
+                  if (key.isNullOrBlank()) return AiOutcome.Failure(AiError.NoApiKey)
+                  return ai.validateKey(key)
+              }
+          }
+
+          class DeleteApiKeyUseCase(private val store: ApiKeyStore) {
+              operator fun invoke() = store.clear()
+          }
+
+          class GetModelUseCase(private val store: ModelStore) {
+              operator fun invoke(): String = store.get()
+          }
+
+          /** Model nomini tekshirib saqlaydi. Bo'sh qiymat standart modelga qaytaradi. */
+          class SaveModelUseCase(private val store: ModelStore) {
+
+              /** true: saqlandi; false: nom noto'g'ri. */
+              operator fun invoke(raw: String): Boolean {
+                  val name = raw.trim().removePrefix("models/")
+                  if (name.isEmpty()) {
+                      store.reset()
+                      return true
+                  }
+                  if (!MODEL_REGEX.matches(name)) return false
+                  store.set(name)
+                  return true
+              }
+
+              private companion object {
+                  val MODEL_REGEX = Regex("^[A-Za-z0-9._-]{1,64}$")
+              }
+          }
+          KAGE_EOF_28
+          note "app/src/main/java/com/kageai/app/memory/ChatDao.kt"
+          cat > "app/src/main/java/com/kageai/app/memory/ChatDao.kt" <<'KAGE_EOF_29'
+          package com.kageai.app.memory
+
+          import androidx.room.Dao
+          import androidx.room.Insert
+          import androidx.room.Query
+          import kotlinx.coroutines.flow.Flow
+
+          @Dao
+          interface ChatDao {
+
+              @Query("SELECT * FROM conversations ORDER BY updatedAt DESC, id DESC")
+              fun observeConversations(): Flow<List<ConversationEntity>>
+
+              @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY createdAt ASC, id ASC")
+              fun observeMessages(conversationId: Long): Flow<List<MessageEntity>>
+
+              @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY createdAt ASC, id ASC")
+              suspend fun getMessages(conversationId: Long): List<MessageEntity>
+
+              @Query("SELECT * FROM conversations WHERE id = :conversationId")
+              suspend fun getConversation(conversationId: Long): ConversationEntity?
+
+              @Insert
+              suspend fun insertConversation(conversation: ConversationEntity): Long
+
+              @Insert
+              suspend fun insertMessage(message: MessageEntity): Long
+
+              @Query("UPDATE conversations SET updatedAt = :time WHERE id = :conversationId")
+              suspend fun touchConversation(conversationId: Long, time: Long)
+
+              @Query("DELETE FROM conversations WHERE id = :conversationId")
+              suspend fun deleteConversation(conversationId: Long)
+          }
+          KAGE_EOF_29
+          note "app/src/main/java/com/kageai/app/memory/ChatEntities.kt"
+          cat > "app/src/main/java/com/kageai/app/memory/ChatEntities.kt" <<'KAGE_EOF_30'
+          package com.kageai.app.memory
+
+          import androidx.room.Entity
+          import androidx.room.ForeignKey
+          import androidx.room.Index
+          import androidx.room.PrimaryKey
+
+          @Entity(tableName = "conversations")
+          data class ConversationEntity(
+              @PrimaryKey(autoGenerate = true) val id: Long = 0,
+              val title: String,
+              val createdAt: Long,
+              val updatedAt: Long
+          )
+
+          @Entity(
+              tableName = "messages",
+              foreignKeys = [
+                  ForeignKey(
+                      entity = ConversationEntity::class,
+                      parentColumns = ["id"],
+                      childColumns = ["conversationId"],
+                      onDelete = ForeignKey.CASCADE
+                  )
+              ],
+              indices = [Index("conversationId")]
+          )
+          data class MessageEntity(
+              @PrimaryKey(autoGenerate = true) val id: Long = 0,
+              val conversationId: Long,
+              /** "USER" yoki "MODEL" */
+              val role: String,
+              val content: String,
+              val createdAt: Long
+          )
+          KAGE_EOF_30
+          note "app/src/main/java/com/kageai/app/memory/KageDatabase.kt"
+          cat > "app/src/main/java/com/kageai/app/memory/KageDatabase.kt" <<'KAGE_EOF_31'
+          package com.kageai.app.memory
+
+          import android.content.Context
+          import androidx.room.Database
+          import androidx.room.Room
+          import androidx.room.RoomDatabase
+          import androidx.room.migration.Migration
+
+          /**
+           * Suhbatlar va xabarlar bazasi.
+           *
+           * Migratsiya yondashuvi: sxema o'zgarsa `version` oshiriladi va [MIGRATIONS]ga
+           * `Migration(eski, yangi)` qo'shiladi. Foydalanuvchi tarixini yo'qotmaslik uchun
+           * `fallbackToDestructiveMigration()` ISHLATILMAYDI. Sxemalar `app/schemas/` ichida.
+           */
+          @Database(
+              entities = [ConversationEntity::class, MessageEntity::class],
+              version = 1,
+              exportSchema = true
+          )
+          abstract class KageDatabase : RoomDatabase() {
+
+              abstract fun chatDao(): ChatDao
+
+              companion object {
+                  const val NAME = "kage.db"
+
+                  val MIGRATIONS: Array<Migration> = emptyArray()
+
+                  fun create(context: Context): KageDatabase =
+                      Room.databaseBuilder(context.applicationContext, KageDatabase::class.java, NAME)
+                          .addMigrations(*MIGRATIONS)
+                          .build()
+              }
+          }
+          KAGE_EOF_31
+          note "app/src/main/java/com/kageai/app/memory/README.md"
+          cat > "app/src/main/java/com/kageai/app/memory/README.md" <<'KAGE_EOF_32'
+          # memory/ — xotira tizimi
+
+          Hozir: Room bazasi (`KageDatabase`, `ChatDao`, `ConversationEntity`, `MessageEntity`) —
+          suhbatlar va xabarlar (2-bosqich, tayyor).
+
+          Keyingi (5-bosqich): foydalanuvchi faktlari va suhbat xulosalari.
+          KAGE_EOF_32
+          note "app/src/main/java/com/kageai/app/presentation/chat/ChatScreen.kt"
+          cat > "app/src/main/java/com/kageai/app/presentation/chat/ChatScreen.kt" <<'KAGE_EOF_33'
+          package com.kageai.app.presentation.chat
+
+          import androidx.compose.foundation.layout.Arrangement
+          import androidx.compose.foundation.layout.Box
+          import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.PaddingValues
+          import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.Spacer
+          import androidx.compose.foundation.layout.fillMaxSize
+          import androidx.compose.foundation.layout.fillMaxWidth
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.foundation.layout.size
+          import androidx.compose.foundation.layout.widthIn
+          import androidx.compose.foundation.layout.width
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.lazy.rememberLazyListState
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material3.Button
+          import androidx.compose.material3.CircularProgressIndicator
+          import androidx.compose.material3.ExperimentalMaterial3Api
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.OutlinedTextField
+          import androidx.compose.material3.Scaffold
+          import androidx.compose.material3.Surface
+          import androidx.compose.material3.Text
+          import androidx.compose.material3.TextButton
+          import androidx.compose.material3.TopAppBar
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.LaunchedEffect
+          import androidx.compose.runtime.getValue
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.res.stringResource
+          import androidx.compose.ui.unit.dp
+          import androidx.lifecycle.compose.collectAsStateWithLifecycle
+          import com.kageai.app.R
+          import com.kageai.app.ai.api.AiError
+          import com.kageai.app.domain.model.Message
+          import com.kageai.app.domain.model.Role
+          import com.kageai.app.presentation.common.asText
+          import java.text.DateFormat
+          import java.util.Date
+
+          @Composable
+          fun ChatScreen(
+              viewModel: ChatViewModel,
+              onBack: () -> Unit,
+              onOpenHistory: () -> Unit,
+              onOpenSettings: () -> Unit
+          ) {
+              val state by viewModel.uiState.collectAsStateWithLifecycle()
+              ChatContent(
+                  state = state,
+                  onBack = onBack,
+                  onOpenHistory = onOpenHistory,
+                  onOpenSettings = onOpenSettings,
+                  onNew = viewModel::onNewConversation,
+                  onInputChange = viewModel::onInputChange,
+                  onSend = viewModel::onSend,
+                  onRetry = viewModel::onRetry
+              )
+          }
+
+          @OptIn(ExperimentalMaterial3Api::class)
+          @Composable
+          private fun ChatContent(
+              state: ChatUiState,
+              onBack: () -> Unit,
+              onOpenHistory: () -> Unit,
+              onOpenSettings: () -> Unit,
+              onNew: () -> Unit,
+              onInputChange: (String) -> Unit,
+              onSend: () -> Unit,
+              onRetry: () -> Unit
+          ) {
+              val listState = rememberLazyListState()
+              val itemCount = state.messages.size + if (state.isSending) 1 else 0
+
+              // Yangi xabar yoki yuklanish paydo bo'lganda pastga aylantirish.
+              LaunchedEffect(itemCount, state.conversationId) {
+                  if (itemCount > 0) listState.animateScrollToItem(itemCount - 1)
+              }
+
+              Scaffold(
+                  topBar = {
+                      TopAppBar(
+                          title = { Text(stringResource(R.string.chat_title)) },
+                          navigationIcon = {
+                              TextButton(onClick = onBack) { Text(stringResource(R.string.common_back)) }
+                          },
+                          actions = {
+                              TextButton(onClick = onNew) { Text(stringResource(R.string.chat_new)) }
+                              TextButton(onClick = onOpenHistory) { Text(stringResource(R.string.chat_history)) }
+                          }
+                      )
+                  }
+              ) { padding ->
+                  Column(
+                      modifier = Modifier
+                          .fillMaxSize()
+                          .padding(padding)
+                  ) {
+                      Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                          if (state.messages.isEmpty() && !state.isSending) {
+                              Text(
+                                  text = stringResource(R.string.chat_empty),
+                                  style = MaterialTheme.typography.bodyLarge,
+                                  modifier = Modifier
+                                      .align(Alignment.Center)
+                                      .padding(24.dp)
+                              )
+                          } else {
+                              LazyColumn(
+                                  state = listState,
+                                  modifier = Modifier.fillMaxSize(),
+                                  contentPadding = PaddingValues(12.dp),
+                                  verticalArrangement = Arrangement.spacedBy(8.dp)
+                              ) {
+                                  items(state.messages, key = { it.id }) { message ->
+                                      MessageBubble(message)
+                                  }
+                                  if (state.isSending) {
+                                      item(key = "loading") { LoadingBubble() }
+                                  }
+                              }
+                          }
+                      }
+
+                      val error = state.error
+                      if (error != null) {
+                          ErrorBanner(
+                              error = error,
+                              canRetry = state.canRetry,
+                              onRetry = onRetry,
+                              onOpenSettings = onOpenSettings
+                          )
+                      }
+
+                      InputRow(
+                          input = state.input,
+                          canSend = state.input.isNotBlank() && !state.isBusy,
+                          onInputChange = onInputChange,
+                          onSend = onSend
+                      )
+                  }
+              }
+          }
+
+          @Composable
+          private fun MessageBubble(message: Message) {
+              val isUser = message.role == Role.USER
+              Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
+              ) {
+                  Surface(
+                      shape = RoundedCornerShape(16.dp),
+                      color = if (isUser) {
+                          MaterialTheme.colorScheme.primaryContainer
+                      } else {
+                          MaterialTheme.colorScheme.surfaceVariant
+                      },
+                      modifier = Modifier.widthIn(max = 320.dp)
+                  ) {
+                      Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                          Text(text = message.content, style = MaterialTheme.typography.bodyLarge)
+                          Text(
+                              text = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(message.createdAt)),
+                              style = MaterialTheme.typography.labelSmall,
+                              color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                          )
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          private fun LoadingBubble() {
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                  CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                  Spacer(modifier = Modifier.width(8.dp))
+                  Text(
+                      text = stringResource(R.string.chat_thinking),
+                      style = MaterialTheme.typography.bodyMedium
+                  )
+              }
+          }
+
+          @Composable
+          private fun ErrorBanner(
+              error: AiError,
+              canRetry: Boolean,
+              onRetry: () -> Unit,
+              onOpenSettings: () -> Unit
+          ) {
+              Surface(
+                  color = MaterialTheme.colorScheme.errorContainer,
+                  modifier = Modifier.fillMaxWidth()
+              ) {
+                  Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                      Text(
+                          text = error.asText(),
+                          color = MaterialTheme.colorScheme.onErrorContainer,
+                          style = MaterialTheme.typography.bodyMedium
+                      )
+                      Row {
+                          if (canRetry) {
+                              TextButton(onClick = onRetry) { Text(stringResource(R.string.chat_retry)) }
+                          }
+                          if (error is AiError.NoApiKey || error is AiError.InvalidKey) {
+                              TextButton(onClick = onOpenSettings) {
+                                  Text(stringResource(R.string.chat_open_settings))
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          private fun InputRow(
+              input: String,
+              canSend: Boolean,
+              onInputChange: (String) -> Unit,
+              onSend: () -> Unit
+          ) {
+              Row(
+                  modifier = Modifier
+                      .fillMaxWidth()
+                      .padding(8.dp),
+                  verticalAlignment = Alignment.CenterVertically
+              ) {
+                  OutlinedTextField(
+                      value = input,
+                      onValueChange = onInputChange,
+                      modifier = Modifier.weight(1f),
+                      placeholder = { Text(stringResource(R.string.chat_input_hint)) },
+                      maxLines = 5
+                  )
+                  Spacer(modifier = Modifier.width(8.dp))
+                  Button(onClick = onSend, enabled = canSend) {
+                      Text(stringResource(R.string.chat_send))
+                  }
+              }
+          }
+          KAGE_EOF_33
+          note "app/src/main/java/com/kageai/app/presentation/chat/ChatViewModel.kt"
+          cat > "app/src/main/java/com/kageai/app/presentation/chat/ChatViewModel.kt" <<'KAGE_EOF_34'
+          package com.kageai.app.presentation.chat
+
+          import androidx.lifecycle.ViewModel
+          import androidx.lifecycle.viewModelScope
+          import com.kageai.app.ai.api.AiError
+          import com.kageai.app.ai.api.AiOutcome
+          import com.kageai.app.domain.model.Message
+          import com.kageai.app.domain.model.Role
+          import com.kageai.app.domain.usecase.AddUserMessageUseCase
+          import com.kageai.app.domain.usecase.ObserveMessagesUseCase
+          import com.kageai.app.domain.usecase.RequestAiReplyUseCase
+          import kotlinx.coroutines.CancellationException
+          import kotlinx.coroutines.ExperimentalCoroutinesApi
+          import kotlinx.coroutines.flow.MutableStateFlow
+          import kotlinx.coroutines.flow.SharingStarted
+          import kotlinx.coroutines.flow.StateFlow
+          import kotlinx.coroutines.flow.combine
+          import kotlinx.coroutines.flow.flatMapLatest
+          import kotlinx.coroutines.flow.flowOf
+          import kotlinx.coroutines.flow.stateIn
+          import kotlinx.coroutines.flow.update
+          import kotlinx.coroutines.launch
+
+          data class ChatUiState(
+              val conversationId: Long? = null,
+              val messages: List<Message> = emptyList(),
+              val input: String = "",
+              /** Joriy suhbat uchun AI javobi kutilmoqda. */
+              val isSending: Boolean = false,
+              /** Biror suhbat uchun so'rov ketmoqda (takroriy yuborishni to'xtatadi). */
+              val isBusy: Boolean = false,
+              val error: AiError? = null,
+              val canRetry: Boolean = false
+          )
+
+          @OptIn(ExperimentalCoroutinesApi::class)
+          class ChatViewModel(
+              observeMessages: ObserveMessagesUseCase,
+              private val addUserMessage: AddUserMessageUseCase,
+              private val requestAiReply: RequestAiReplyUseCase
+          ) : ViewModel() {
+
+              private data class Local(
+                  val input: String = "",
+                  val busy: Boolean = false,
+                  val busyConversationId: Long? = null,
+                  val error: AiError? = null
+              )
+
+              private val currentId = MutableStateFlow<Long?>(null)
+              private val local = MutableStateFlow(Local())
+
+              val uiState: StateFlow<ChatUiState> = combine(
+                  currentId,
+                  currentId.flatMapLatest { id ->
+                      if (id == null) flowOf(emptyList<Message>()) else observeMessages(id)
+                  },
+                  local
+              ) { id, messages, l ->
+                  ChatUiState(
+                      conversationId = id,
+                      messages = messages,
+                      input = l.input,
+                      isSending = l.busy && (l.busyConversationId == null || l.busyConversationId == id),
+                      isBusy = l.busy,
+                      error = l.error,
+                      canRetry = l.error != null && !l.busy && messages.lastOrNull()?.role == Role.USER
+                  )
+              }.stateIn(viewModelScope, SharingStarted.Eagerly, ChatUiState())
+
+              fun onInputChange(text: String) {
+                  local.update { it.copy(input = text.take(MAX_INPUT_CHARS)) }
+              }
+
+              fun onSend() {
+                  val snapshot = local.value
+                  val text = snapshot.input.trim()
+                  if (text.isEmpty() || snapshot.busy) return
+
+                  local.update {
+                      it.copy(input = "", busy = true, busyConversationId = currentId.value, error = null)
+                  }
+                  viewModelScope.launch {
+                      val id = try {
+                          addUserMessage(currentId.value, text)
+                      } catch (e: CancellationException) {
+                          throw e
+                      } catch (e: Exception) {
+                          local.update {
+                              it.copy(busy = false, busyConversationId = null, error = AiError.Unknown(null))
+                          }
+                          return@launch
+                      }
+                      currentId.value = id
+                      local.update { it.copy(busyConversationId = id) }
+                      deliverReply(id)
+                  }
+              }
+
+              fun onRetry() {
+                  val id = currentId.value ?: return
+                  if (local.value.busy) return
+                  local.update { it.copy(busy = true, busyConversationId = id, error = null) }
+                  viewModelScope.launch { deliverReply(id) }
+              }
+
+              fun onNewConversation() {
+                  currentId.value = null
+                  local.update { it.copy(input = "", error = null) }
+              }
+
+              fun onOpenConversation(id: Long) {
+                  currentId.value = id
+                  local.update { it.copy(input = "", error = null) }
+              }
+
+              /** Tarix ekranida suhbat o'chirilganda chaqiriladi. */
+              fun onConversationDeleted(id: Long) {
+                  if (currentId.value == id) onNewConversation()
+              }
+
+              fun onDismissError() {
+                  local.update { it.copy(error = null) }
+              }
+
+              private suspend fun deliverReply(id: Long) {
+                  val outcome = try {
+                      requestAiReply(id)
+                  } catch (e: CancellationException) {
+                      throw e
+                  } catch (e: Exception) {
+                      AiOutcome.Failure(AiError.Unknown(null))
+                  }
+                  local.update {
+                      it.copy(
+                          busy = false,
+                          busyConversationId = null,
+                          error = if (outcome is AiOutcome.Failure && currentId.value == id) outcome.error else null
+                      )
+                  }
+              }
+
+              companion object {
+                  const val MAX_INPUT_CHARS = 4_000
+              }
+          }
+          KAGE_EOF_34
+          note "app/src/main/java/com/kageai/app/presentation/common/ErrorText.kt"
+          cat > "app/src/main/java/com/kageai/app/presentation/common/ErrorText.kt" <<'KAGE_EOF_35'
+          package com.kageai.app.presentation.common
+
+          import androidx.compose.runtime.Composable
+          import androidx.compose.ui.res.stringResource
+          import com.kageai.app.R
+          import com.kageai.app.ai.api.AiError
+
+          /** AI xatosini foydalanuvchiga tushunarli o'zbekcha matnga aylantiradi. */
+          @Composable
+          fun AiError.asText(): String = when (this) {
+              AiError.NoApiKey -> stringResource(R.string.err_no_key)
+              AiError.NoInternet -> stringResource(R.string.err_no_internet)
+              AiError.Network -> stringResource(R.string.err_network)
+              AiError.Timeout -> stringResource(R.string.err_timeout)
+              AiError.InvalidKey -> stringResource(R.string.err_invalid_key)
+              is AiError.PermissionDenied -> stringResource(R.string.err_permission)
+              AiError.RateLimited -> stringResource(R.string.err_rate_limited)
+              AiError.ModelNotFound -> stringResource(R.string.err_model_not_found)
+              AiError.Blocked -> stringResource(R.string.err_blocked)
+              AiError.EmptyResponse -> stringResource(R.string.err_empty)
+              AiError.BadResponse -> stringResource(R.string.err_bad_response)
+              is AiError.BadRequest -> stringResource(R.string.err_bad_request)
+              is AiError.Server -> stringResource(R.string.err_server, code)
+              is AiError.Unknown -> stringResource(R.string.err_unknown)
+          }
+          KAGE_EOF_35
+          note "app/src/main/java/com/kageai/app/presentation/common/SimpleViewModelFactory.kt"
+          cat > "app/src/main/java/com/kageai/app/presentation/common/SimpleViewModelFactory.kt" <<'KAGE_EOF_36'
+          package com.kageai.app.presentation.common
+
+          import androidx.lifecycle.ViewModel
+          import androidx.lifecycle.ViewModelProvider
+
+          class SimpleViewModelFactory<VM : ViewModel>(
+              private val builder: () -> VM
+          ) : ViewModelProvider.Factory {
+
+              @Suppress("UNCHECKED_CAST")
+              override fun <T : ViewModel> create(modelClass: Class<T>): T = builder() as T
+          }
+          KAGE_EOF_36
+          note "app/src/main/java/com/kageai/app/presentation/history/HistoryScreen.kt"
+          cat > "app/src/main/java/com/kageai/app/presentation/history/HistoryScreen.kt" <<'KAGE_EOF_37'
+          package com.kageai.app.presentation.history
+
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.layout.Arrangement
+          import androidx.compose.foundation.layout.Box
+          import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.PaddingValues
+          import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.fillMaxSize
+          import androidx.compose.foundation.layout.fillMaxWidth
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.material3.AlertDialog
+          import androidx.compose.material3.Card
+          import androidx.compose.material3.ExperimentalMaterial3Api
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.Scaffold
+          import androidx.compose.material3.Text
+          import androidx.compose.material3.TextButton
+          import androidx.compose.material3.TopAppBar
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.remember
+          import androidx.compose.runtime.setValue
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.res.stringResource
+          import androidx.compose.ui.unit.dp
+          import androidx.lifecycle.compose.collectAsStateWithLifecycle
+          import com.kageai.app.R
+          import com.kageai.app.domain.model.Conversation
+          import java.text.DateFormat
+          import java.util.Date
+
+          @OptIn(ExperimentalMaterial3Api::class)
+          @Composable
+          fun HistoryScreen(
+              viewModel: HistoryViewModel,
+              onBack: () -> Unit,
+              onOpen: (Long) -> Unit,
+              onNew: () -> Unit,
+              onDeleted: (Long) -> Unit
+          ) {
+              val conversations by viewModel.conversations.collectAsStateWithLifecycle()
+              var pendingDelete by remember { mutableStateOf<Conversation?>(null) }
+
+              Scaffold(
+                  topBar = {
+                      TopAppBar(
+                          title = { Text(stringResource(R.string.history_title)) },
+                          navigationIcon = {
+                              TextButton(onClick = onBack) { Text(stringResource(R.string.common_back)) }
+                          },
+                          actions = {
+                              TextButton(onClick = onNew) { Text(stringResource(R.string.history_new)) }
+                          }
+                      )
+                  }
+              ) { padding ->
+                  Box(
+                      modifier = Modifier
+                          .fillMaxSize()
+                          .padding(padding)
+                  ) {
+                      if (conversations.isEmpty()) {
+                          Text(
+                              text = stringResource(R.string.history_empty),
+                              style = MaterialTheme.typography.bodyLarge,
+                              modifier = Modifier
+                                  .align(Alignment.Center)
+                                  .padding(24.dp)
+                          )
+                      } else {
+                          LazyColumn(
+                              modifier = Modifier.fillMaxSize(),
+                              contentPadding = PaddingValues(12.dp),
+                              verticalArrangement = Arrangement.spacedBy(8.dp)
+                          ) {
+                              items(conversations, key = { it.id }) { conversation ->
+                                  ConversationCard(
+                                      conversation = conversation,
+                                      onClick = { onOpen(conversation.id) },
+                                      onDelete = { pendingDelete = conversation }
+                                  )
+                              }
+                          }
+                      }
+                  }
+              }
+
+              val target = pendingDelete
+              if (target != null) {
+                  AlertDialog(
+                      onDismissRequest = { pendingDelete = null },
+                      title = { Text(stringResource(R.string.history_delete_title)) },
+                      text = { Text(stringResource(R.string.history_delete_text)) },
+                      confirmButton = {
+                          TextButton(onClick = {
+                              viewModel.onDelete(target.id)
+                              onDeleted(target.id)
+                              pendingDelete = null
+                          }) { Text(stringResource(R.string.common_delete)) }
+                      },
+                      dismissButton = {
+                          TextButton(onClick = { pendingDelete = null }) {
+                              Text(stringResource(R.string.common_cancel))
+                          }
+                      }
+                  )
+              }
+          }
+
+          @Composable
+          private fun ConversationCard(
+              conversation: Conversation,
+              onClick: () -> Unit,
+              onDelete: () -> Unit
+          ) {
+              Card(modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)) {
+                  Row(
+                      modifier = Modifier
+                          .fillMaxWidth()
+                          .padding(start = 16.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
+                      verticalAlignment = Alignment.CenterVertically
+                  ) {
+                      Column(modifier = Modifier.weight(1f)) {
+                          Text(
+                              text = conversation.title.ifBlank { "…" },
+                              style = MaterialTheme.typography.titleMedium,
+                              maxLines = 2
+                          )
+                          Text(
+                              text = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+                                  .format(Date(conversation.updatedAt)),
+                              style = MaterialTheme.typography.labelSmall
+                          )
+                      }
+                      TextButton(onClick = onDelete) { Text(stringResource(R.string.common_delete)) }
+                  }
+              }
+          }
+          KAGE_EOF_37
+          note "app/src/main/java/com/kageai/app/presentation/history/HistoryViewModel.kt"
+          cat > "app/src/main/java/com/kageai/app/presentation/history/HistoryViewModel.kt" <<'KAGE_EOF_38'
+          package com.kageai.app.presentation.history
+
+          import androidx.lifecycle.ViewModel
+          import androidx.lifecycle.viewModelScope
+          import com.kageai.app.domain.model.Conversation
+          import com.kageai.app.domain.usecase.DeleteConversationUseCase
+          import com.kageai.app.domain.usecase.ObserveConversationsUseCase
+          import kotlinx.coroutines.flow.SharingStarted
+          import kotlinx.coroutines.flow.StateFlow
+          import kotlinx.coroutines.flow.stateIn
+          import kotlinx.coroutines.launch
+
+          class HistoryViewModel(
+              observeConversations: ObserveConversationsUseCase,
+              private val deleteConversation: DeleteConversationUseCase
+          ) : ViewModel() {
+
+              val conversations: StateFlow<List<Conversation>> = observeConversations()
+                  .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+              fun onDelete(id: Long) {
+                  viewModelScope.launch { deleteConversation(id) }
+              }
+          }
+          KAGE_EOF_38
+          note "app/src/main/java/com/kageai/app/presentation/home/HomeScreen.kt"
+          cat > "app/src/main/java/com/kageai/app/presentation/home/HomeScreen.kt" <<'KAGE_EOF_39'
+          package com.kageai.app.presentation.home
+
+          import androidx.compose.foundation.layout.Arrangement
+          import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.Spacer
+          import androidx.compose.foundation.layout.fillMaxSize
+          import androidx.compose.foundation.layout.fillMaxWidth
+          import androidx.compose.foundation.layout.height
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.material3.Button
+          import androidx.compose.material3.Card
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.OutlinedButton
+          import androidx.compose.material3.Scaffold
+          import androidx.compose.material3.Text
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.getValue
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.res.stringResource
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+          import androidx.lifecycle.compose.collectAsStateWithLifecycle
+          import com.kageai.app.R
+          import com.kageai.app.domain.model.AppStatus
+
+          @Composable
+          fun HomeScreen(
+              viewModel: HomeViewModel,
+              onOpenChat: () -> Unit,
+              onOpenHistory: () -> Unit,
+              onOpenSettings: () -> Unit
+          ) {
+              val state by viewModel.uiState.collectAsStateWithLifecycle()
+              HomeContent(
+                  state = state,
+                  onOpenChat = onOpenChat,
+                  onOpenHistory = onOpenHistory,
+                  onOpenSettings = onOpenSettings
+              )
+          }
+
+          @Composable
+          private fun HomeContent(
+              state: HomeUiState,
+              onOpenChat: () -> Unit,
+              onOpenHistory: () -> Unit,
+              onOpenSettings: () -> Unit
+          ) {
+              Scaffold { padding ->
+                  Column(
+                      modifier = Modifier
+                          .fillMaxSize()
+                          .padding(padding)
+                          .padding(24.dp),
+                      verticalArrangement = Arrangement.Center,
+                      horizontalAlignment = Alignment.CenterHorizontally
+                  ) {
+                      Text(
+                          text = stringResource(R.string.home_title),
+                          style = MaterialTheme.typography.displayMedium,
+                          fontWeight = FontWeight.Bold,
+                          color = MaterialTheme.colorScheme.primary
+                      )
+                      Text(
+                          text = stringResource(R.string.home_subtitle),
+                          style = MaterialTheme.typography.titleMedium
+                      )
+                      Spacer(modifier = Modifier.height(32.dp))
+                      state.status?.let { StatusCard(it) }
+                      Spacer(modifier = Modifier.height(24.dp))
+                      Button(onClick = onOpenChat, modifier = Modifier.fillMaxWidth()) {
+                          Text(stringResource(R.string.btn_open_chat))
+                      }
+                      Spacer(modifier = Modifier.height(8.dp))
+                      OutlinedButton(onClick = onOpenHistory, modifier = Modifier.fillMaxWidth()) {
+                          Text(stringResource(R.string.btn_open_history))
+                      }
+                      Spacer(modifier = Modifier.height(8.dp))
+                      OutlinedButton(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) {
+                          Text(stringResource(R.string.btn_open_settings))
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          private fun StatusCard(status: AppStatus) {
+              Card(modifier = Modifier.fillMaxWidth()) {
+                  Column(modifier = Modifier.padding(16.dp)) {
+                      Text(
+                          text = stringResource(R.string.status_heading),
+                          style = MaterialTheme.typography.titleMedium,
+                          fontWeight = FontWeight.Bold
+                      )
+                      Spacer(modifier = Modifier.height(12.dp))
+                      StatusRow(
+                          label = stringResource(R.string.label_version),
+                          value = status.versionName
+                      )
+                      StatusRow(
+                          label = stringResource(R.string.label_android),
+                          value = "${status.androidRelease} (API ${status.sdkInt})"
+                      )
+                      StatusRow(
+                          label = stringResource(R.string.label_stage),
+                          value = stringResource(R.string.value_stage)
+                      )
+                  }
+              }
+          }
+
+          @Composable
+          private fun StatusRow(label: String, value: String) {
+              Row(
+                  modifier = Modifier
+                      .fillMaxWidth()
+                      .padding(vertical = 4.dp),
+                  horizontalArrangement = Arrangement.SpaceBetween
+              ) {
+                  Text(text = label, style = MaterialTheme.typography.bodyMedium)
+                  Text(
+                      text = value,
+                      style = MaterialTheme.typography.bodyMedium,
+                      fontWeight = FontWeight.Medium
+                  )
+              }
+          }
+          KAGE_EOF_39
+          note "app/src/main/java/com/kageai/app/presentation/navigation/KageRoot.kt"
+          cat > "app/src/main/java/com/kageai/app/presentation/navigation/KageRoot.kt" <<'KAGE_EOF_40'
+          package com.kageai.app.presentation.navigation
+
+          import androidx.activity.compose.BackHandler
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.saveable.rememberSaveable
+          import androidx.compose.runtime.setValue
+          import com.kageai.app.presentation.chat.ChatScreen
+          import com.kageai.app.presentation.chat.ChatViewModel
+          import com.kageai.app.presentation.history.HistoryScreen
+          import com.kageai.app.presentation.history.HistoryViewModel
+          import com.kageai.app.presentation.home.HomeScreen
+          import com.kageai.app.presentation.home.HomeViewModel
+          import com.kageai.app.presentation.settings.SettingsScreen
+          import com.kageai.app.presentation.settings.SettingsViewModel
+
+          enum class Screen { HOME, CHAT, HISTORY, SETTINGS }
+
+          /** Oddiy holatga asoslangan navigatsiya (qo'shimcha kutubxonasiz). */
+          @Composable
+          fun KageRoot(
+              homeViewModel: HomeViewModel,
+              chatViewModel: ChatViewModel,
+              historyViewModel: HistoryViewModel,
+              settingsViewModel: SettingsViewModel
+          ) {
+              var screen by rememberSaveable { mutableStateOf(Screen.HOME) }
+
+              BackHandler(enabled = screen != Screen.HOME) {
+                  screen = if (screen == Screen.HISTORY) Screen.CHAT else Screen.HOME
+              }
+
+              when (screen) {
+                  Screen.HOME -> HomeScreen(
+                      viewModel = homeViewModel,
+                      onOpenChat = { screen = Screen.CHAT },
+                      onOpenHistory = { screen = Screen.HISTORY },
+                      onOpenSettings = { screen = Screen.SETTINGS }
+                  )
+                  Screen.CHAT -> ChatScreen(
+                      viewModel = chatViewModel,
+                      onBack = { screen = Screen.HOME },
+                      onOpenHistory = { screen = Screen.HISTORY },
+                      onOpenSettings = { screen = Screen.SETTINGS }
+                  )
+                  Screen.HISTORY -> HistoryScreen(
+                      viewModel = historyViewModel,
+                      onBack = { screen = Screen.CHAT },
+                      onOpen = { id ->
+                          chatViewModel.onOpenConversation(id)
+                          screen = Screen.CHAT
+                      },
+                      onNew = {
+                          chatViewModel.onNewConversation()
+                          screen = Screen.CHAT
+                      },
+                      onDeleted = { id -> chatViewModel.onConversationDeleted(id) }
+                  )
+                  Screen.SETTINGS -> SettingsScreen(
+                      viewModel = settingsViewModel,
+                      onBack = { screen = Screen.HOME }
+                  )
+              }
+          }
+          KAGE_EOF_40
+          note "app/src/main/java/com/kageai/app/presentation/settings/SettingsScreen.kt"
+          cat > "app/src/main/java/com/kageai/app/presentation/settings/SettingsScreen.kt" <<'KAGE_EOF_41'
+          package com.kageai.app.presentation.settings
+
+          import androidx.compose.foundation.layout.Arrangement
+          import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.Spacer
+          import androidx.compose.foundation.layout.fillMaxSize
+          import androidx.compose.foundation.layout.fillMaxWidth
+          import androidx.compose.foundation.layout.height
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.text.KeyboardOptions
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.Button
+          import androidx.compose.material3.CircularProgressIndicator
+          import androidx.compose.material3.ExperimentalMaterial3Api
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.OutlinedButton
+          import androidx.compose.material3.OutlinedTextField
+          import androidx.compose.material3.Scaffold
+          import androidx.compose.material3.Text
+          import androidx.compose.material3.TextButton
+          import androidx.compose.material3.TopAppBar
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.getValue
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.res.stringResource
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.input.KeyboardType
+          import androidx.compose.ui.text.input.PasswordVisualTransformation
+          import androidx.compose.ui.unit.dp
+          import androidx.lifecycle.compose.collectAsStateWithLifecycle
+          import com.kageai.app.R
+          import com.kageai.app.domain.usecase.KeyStatus
+          import com.kageai.app.presentation.common.asText
+
+          @OptIn(ExperimentalMaterial3Api::class)
+          @Composable
+          fun SettingsScreen(
+              viewModel: SettingsViewModel,
+              onBack: () -> Unit
+          ) {
+              val state by viewModel.uiState.collectAsStateWithLifecycle()
+
+              Scaffold(
+                  topBar = {
+                      TopAppBar(
+                          title = { Text(stringResource(R.string.settings_title)) },
+                          navigationIcon = {
+                              TextButton(onClick = onBack) { Text(stringResource(R.string.common_back)) }
+                          }
+                      )
+                  }
+              ) { padding ->
+                  Column(
+                      modifier = Modifier
+                          .fillMaxSize()
+                          .padding(padding)
+                          .padding(16.dp)
+                          .verticalScroll(rememberScrollState()),
+                      verticalArrangement = Arrangement.spacedBy(8.dp)
+                  ) {
+                      Text(
+                          text = stringResource(R.string.settings_key_section),
+                          style = MaterialTheme.typography.titleMedium,
+                          fontWeight = FontWeight.Bold
+                      )
+                      val keyStatus = state.keyStatus
+                      Text(
+                          text = when (keyStatus) {
+                              is KeyStatus.Saved -> stringResource(R.string.settings_key_saved, keyStatus.masked)
+                              KeyStatus.Missing -> stringResource(R.string.settings_key_missing)
+                          },
+                          style = MaterialTheme.typography.bodyMedium
+                      )
+                      OutlinedTextField(
+                          value = state.keyInput,
+                          onValueChange = viewModel::onKeyInputChange,
+                          modifier = Modifier.fillMaxWidth(),
+                          label = { Text(stringResource(R.string.settings_key_input_label)) },
+                          singleLine = true,
+                          visualTransformation = PasswordVisualTransformation(),
+                          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
+                      )
+                      Button(
+                          onClick = viewModel::onSaveKey,
+                          enabled = !state.isBusy,
+                          modifier = Modifier.fillMaxWidth()
+                      ) { Text(stringResource(R.string.settings_btn_save)) }
+                      OutlinedButton(
+                          onClick = viewModel::onCheckStoredKey,
+                          enabled = !state.isBusy && keyStatus is KeyStatus.Saved,
+                          modifier = Modifier.fillMaxWidth()
+                      ) { Text(stringResource(R.string.settings_btn_check)) }
+                      OutlinedButton(
+                          onClick = viewModel::onDeleteKey,
+                          enabled = !state.isBusy && keyStatus is KeyStatus.Saved,
+                          modifier = Modifier.fillMaxWidth()
+                      ) { Text(stringResource(R.string.settings_btn_delete)) }
+
+                      if (state.isBusy) {
+                          CircularProgressIndicator()
+                      }
+                      val message = state.message
+                      if (message != null) {
+                          MessageText(message)
+                      }
+
+                      Text(
+                          text = stringResource(R.string.settings_get_key),
+                          style = MaterialTheme.typography.bodySmall
+                      )
+
+                      Spacer(modifier = Modifier.height(16.dp))
+
+                      Text(
+                          text = stringResource(R.string.settings_model_section),
+                          style = MaterialTheme.typography.titleMedium,
+                          fontWeight = FontWeight.Bold
+                      )
+                      OutlinedTextField(
+                          value = state.model,
+                          onValueChange = viewModel::onModelInputChange,
+                          modifier = Modifier.fillMaxWidth(),
+                          label = { Text(stringResource(R.string.settings_model_label)) },
+                          singleLine = true
+                      )
+                      Text(
+                          text = stringResource(R.string.settings_model_hint),
+                          style = MaterialTheme.typography.bodySmall
+                      )
+                      OutlinedButton(
+                          onClick = viewModel::onSaveModel,
+                          modifier = Modifier.fillMaxWidth()
+                      ) { Text(stringResource(R.string.settings_btn_model_save)) }
+
+                      Spacer(modifier = Modifier.height(16.dp))
+
+                      Text(
+                          text = stringResource(R.string.settings_privacy),
+                          style = MaterialTheme.typography.bodySmall
+                      )
+                  }
+              }
+          }
+
+          @Composable
+          private fun MessageText(message: SettingsMessage) {
+              val isError = message is SettingsMessage.Failure || message is SettingsMessage.ModelInvalid
+              val text = when (message) {
+                  SettingsMessage.KeySaved -> stringResource(R.string.msg_key_saved)
+                  SettingsMessage.KeyValid -> stringResource(R.string.msg_key_valid)
+                  SettingsMessage.KeyDeleted -> stringResource(R.string.msg_key_deleted)
+                  SettingsMessage.ModelSaved -> stringResource(R.string.msg_model_saved)
+                  SettingsMessage.ModelInvalid -> stringResource(R.string.msg_model_invalid)
+                  is SettingsMessage.Failure -> message.error.asText()
+              }
+              Text(
+                  text = text,
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = if (isError) MaterialTheme.colorScheme.error else Color(0xFF2E7D32)
+              )
+          }
+          KAGE_EOF_41
+          note "app/src/main/java/com/kageai/app/presentation/settings/SettingsViewModel.kt"
+          cat > "app/src/main/java/com/kageai/app/presentation/settings/SettingsViewModel.kt" <<'KAGE_EOF_42'
+          package com.kageai.app.presentation.settings
+
+          import androidx.lifecycle.ViewModel
+          import androidx.lifecycle.viewModelScope
+          import com.kageai.app.ai.api.AiError
+          import com.kageai.app.ai.api.AiOutcome
+          import com.kageai.app.domain.usecase.DeleteApiKeyUseCase
+          import com.kageai.app.domain.usecase.GetKeyStatusUseCase
+          import com.kageai.app.domain.usecase.GetModelUseCase
+          import com.kageai.app.domain.usecase.KeyStatus
+          import com.kageai.app.domain.usecase.SaveApiKeyUseCase
+          import com.kageai.app.domain.usecase.SaveModelUseCase
+          import com.kageai.app.domain.usecase.ValidateStoredKeyUseCase
+          import kotlinx.coroutines.flow.MutableStateFlow
+          import kotlinx.coroutines.flow.StateFlow
+          import kotlinx.coroutines.flow.asStateFlow
+          import kotlinx.coroutines.flow.update
+          import kotlinx.coroutines.launch
+
+          sealed class SettingsMessage {
+              data object KeySaved : SettingsMessage()
+              data object KeyValid : SettingsMessage()
+              data object KeyDeleted : SettingsMessage()
+              data object ModelSaved : SettingsMessage()
+              data object ModelInvalid : SettingsMessage()
+              data class Failure(val error: AiError) : SettingsMessage()
+          }
+
+          data class SettingsUiState(
+              val keyStatus: KeyStatus = KeyStatus.Missing,
+              val keyInput: String = "",
+              val model: String = "",
+              val isBusy: Boolean = false,
+              val message: SettingsMessage? = null
+          )
+
+          class SettingsViewModel(
+              private val getKeyStatus: GetKeyStatusUseCase,
+              private val saveApiKey: SaveApiKeyUseCase,
+              private val validateStoredKey: ValidateStoredKeyUseCase,
+              private val deleteApiKey: DeleteApiKeyUseCase,
+              private val getModel: GetModelUseCase,
+              private val saveModel: SaveModelUseCase
+          ) : ViewModel() {
+
+              private val _uiState = MutableStateFlow(
+                  SettingsUiState(keyStatus = getKeyStatus(), model = getModel())
+              )
+              val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
+
+              fun onKeyInputChange(text: String) {
+                  _uiState.update { it.copy(keyInput = text, message = null) }
+              }
+
+              fun onModelInputChange(text: String) {
+                  _uiState.update { it.copy(model = text, message = null) }
+              }
+
+              fun onSaveKey() {
+                  val state = _uiState.value
+                  if (state.isBusy) return
+                  if (state.keyInput.isBlank()) {
+                      _uiState.update { it.copy(message = SettingsMessage.Failure(AiError.NoApiKey)) }
+                      return
+                  }
+                  _uiState.update { it.copy(isBusy = true, message = null) }
+                  viewModelScope.launch {
+                      val result = saveApiKey(state.keyInput)
+                      _uiState.update { current ->
+                          when (result) {
+                              is AiOutcome.Success -> current.copy(
+                                  isBusy = false,
+                                  keyInput = "",
+                                  keyStatus = getKeyStatus(),
+                                  message = SettingsMessage.KeySaved
+                              )
+                              is AiOutcome.Failure -> current.copy(
+                                  isBusy = false,
+                                  message = SettingsMessage.Failure(result.error)
+                              )
+                          }
+                      }
+                  }
+              }
+
+              fun onCheckStoredKey() {
+                  if (_uiState.value.isBusy) return
+                  _uiState.update { it.copy(isBusy = true, message = null) }
+                  viewModelScope.launch {
+                      val result = validateStoredKey()
+                      _uiState.update { current ->
+                          when (result) {
+                              is AiOutcome.Success -> current.copy(isBusy = false, message = SettingsMessage.KeyValid)
+                              is AiOutcome.Failure -> current.copy(
+                                  isBusy = false,
+                                  message = SettingsMessage.Failure(result.error)
+                              )
+                          }
+                      }
+                  }
+              }
+
+              fun onDeleteKey() {
+                  if (_uiState.value.isBusy) return
+                  deleteApiKey()
+                  _uiState.update {
+                      it.copy(keyStatus = getKeyStatus(), keyInput = "", message = SettingsMessage.KeyDeleted)
+                  }
+              }
+
+              fun onSaveModel() {
+                  val raw = _uiState.value.model
+                  val saved = saveModel(raw)
+                  _uiState.update {
+                      if (saved) {
+                          it.copy(model = getModel(), message = SettingsMessage.ModelSaved)
+                      } else {
+                          it.copy(message = SettingsMessage.ModelInvalid)
+                      }
+                  }
+              }
+          }
+          KAGE_EOF_42
+          note "app/src/main/res/values/strings.xml"
+          cat > "app/src/main/res/values/strings.xml" <<'KAGE_EOF_43'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">KAGE AI</string>
+
+              <!-- Bosh ekran -->
+              <string name="home_title">KAGE AI</string>
+              <string name="home_subtitle">Virtual AI yordamchi</string>
+              <string name="status_heading">Ilova holati</string>
+              <string name="label_version">Versiya</string>
+              <string name="label_android">Android</string>
+              <string name="label_stage">Bosqich</string>
+              <string name="value_stage">2 — AI chat tayyor</string>
+              <string name="btn_open_chat">Chat</string>
+              <string name="btn_open_history">Suhbatlar tarixi</string>
+              <string name="btn_open_settings">Sozlamalar</string>
+
+              <!-- Umumiy -->
+              <string name="common_back">←</string>
+              <string name="common_cancel">Bekor qilish</string>
+              <string name="common_delete">O’chirish</string>
+
+              <!-- Chat -->
+              <string name="chat_title">Chat</string>
+              <string name="chat_new">Yangi</string>
+              <string name="chat_history">Tarix</string>
+              <string name="chat_empty">Salom! Savolingizni yozing.</string>
+              <string name="chat_input_hint">Xabar yozing…</string>
+              <string name="chat_send">Yuborish</string>
+              <string name="chat_thinking">KAGE AI yozmoqda…</string>
+              <string name="chat_retry">Qayta urinish</string>
+              <string name="chat_open_settings">Sozlamalar</string>
+
+              <!-- Tarix -->
+              <string name="history_title">Suhbatlar tarixi</string>
+              <string name="history_empty">Hozircha suhbat yo’q.</string>
+              <string name="history_new">Yangi suhbat</string>
+              <string name="history_delete_title">Suhbatni o’chirasizmi?</string>
+              <string name="history_delete_text">Bu suhbat va uning barcha xabarlari qurilmadan o’chiriladi.</string>
+
+              <!-- Sozlamalar -->
+              <string name="settings_title">Sozlamalar</string>
+              <string name="settings_key_section">Gemini API kaliti</string>
+              <string name="settings_key_missing">Kalit kiritilmagan</string>
+              <string name="settings_key_saved">Kalit saqlangan: %1$s</string>
+              <string name="settings_key_input_label">API kalit</string>
+              <string name="settings_get_key">Kalitni aistudio.google.com/apikey sahifasida bepul yaratishingiz mumkin.</string>
+              <string name="settings_btn_save">Tekshirish va saqlash</string>
+              <string name="settings_btn_check">Saqlangan kalitni tekshirish</string>
+              <string name="settings_btn_delete">Kalitni o’chirish</string>
+              <string name="settings_model_section">Model</string>
+              <string name="settings_model_label">Model nomi</string>
+              <string name="settings_model_hint">Model eskirsa, shu yerda yangisini yozing (masalan, gemini-3.5-flash-lite).</string>
+              <string name="settings_btn_model_save">Modelni saqlash</string>
+              <string name="settings_privacy">Kalit faqat shu qurilmada, Android Keystore bilan shifrlangan holda saqlanadi va faqat Google Gemini serveriga yuboriladi. Suhbat matni faqat AI javobi uchun Google’ga yuboriladi.</string>
+
+              <!-- Sozlamalar xabarlari -->
+              <string name="msg_key_saved">Kalit tekshirildi va saqlandi.</string>
+              <string name="msg_key_valid">Kalit ishlayapti.</string>
+              <string name="msg_key_deleted">Kalit o’chirildi.</string>
+              <string name="msg_model_saved">Model saqlandi.</string>
+              <string name="msg_model_invalid">Model nomi noto’g’ri. Faqat harf, raqam, nuqta, chiziq ishlating.</string>
+
+              <!-- Xatolar -->
+              <string name="err_no_key">API kalit kiritilmagan. Sozlamalarda kalitni kiriting.</string>
+              <string name="err_no_internet">Internet yo’q. Aloqani tekshirib, qayta urinib ko’ring.</string>
+              <string name="err_network">Tarmoq xatosi. Birozdan keyin qayta urinib ko’ring.</string>
+              <string name="err_timeout">Javob kechikdi. Qayta urinib ko’ring.</string>
+              <string name="err_invalid_key">API kalit noto’g’ri yoki muddati tugagan. Sozlamalarda tekshiring.</string>
+              <string name="err_permission">Kalitga bu so’rov uchun ruxsat yo’q (hudud yoki kalit cheklovi bo’lishi mumkin).</string>
+              <string name="err_rate_limited">So’rovlar limiti tugadi. Birozdan keyin urinib ko’ring.</string>
+              <string name="err_model_not_found">Model topilmadi. Sozlamalarda model nomini tekshiring.</string>
+              <string name="err_blocked">Javob xavfsizlik filtri tufayli bloklandi. Savolni boshqacha yozib ko’ring.</string>
+              <string name="err_empty">AI bo’sh javob qaytardi. Qayta urinib ko’ring.</string>
+              <string name="err_bad_response">Serverdan noto’g’ri javob keldi.</string>
+              <string name="err_bad_request">So’rov qabul qilinmadi.</string>
+              <string name="err_server">Gemini serverida xatolik (%1$d). Birozdan keyin urinib ko’ring.</string>
+              <string name="err_unknown">Kutilmagan xatolik yuz berdi.</string>
+          </resources>
+          KAGE_EOF_43
+          note "app/src/test/java/com/kageai/app/ai/GeminiJsonTest.kt"
+          cat > "app/src/test/java/com/kageai/app/ai/GeminiJsonTest.kt" <<'KAGE_EOF_44'
+          package com.kageai.app.ai
+
+          import com.kageai.app.ai.api.AiError
+          import com.kageai.app.ai.api.AiMessage
+          import com.kageai.app.ai.api.AiOutcome
+          import com.kageai.app.ai.api.AiRequest
+          import com.kageai.app.ai.api.AiRole
+          import com.kageai.app.ai.gemini.GeminiConfig
+          import com.kageai.app.ai.gemini.GeminiJson
+          import org.json.JSONObject
+          import org.junit.Assert.assertEquals
+          import org.junit.Assert.assertFalse
+          import org.junit.Assert.assertNull
+          import org.junit.Assert.assertTrue
+          import org.junit.Test
+
+          class GeminiJsonTest {
+
+              private fun failure(outcome: AiOutcome<String>): AiError =
+                  (outcome as AiOutcome.Failure).error
+
+              @Test
+              fun mergeTurnsJoinsSameRoleDropsBlankAndLeadingModel() {
+                  val merged = GeminiJson.mergeTurns(
+                      listOf(
+                          AiMessage(AiRole.MODEL, "eski javob"),
+                          AiMessage(AiRole.USER, "bir"),
+                          AiMessage(AiRole.USER, "ikki"),
+                          AiMessage(AiRole.USER, "   "),
+                          AiMessage(AiRole.MODEL, "javob")
+                      )
+                  )
+                  assertEquals(2, merged.size)
+                  assertEquals(AiRole.USER, merged[0].role)
+                  assertEquals("bir\n\nikki", merged[0].text)
+                  assertEquals(AiRole.MODEL, merged[1].role)
+              }
+
+              @Test
+              fun buildBodyHasRolesPartsAndSystemInstruction() {
+                  val body = GeminiJson.buildGenerateBody(
+                      AiRequest(
+                          apiKey = "SECRET",
+                          model = "m",
+                          messages = listOf(
+                              AiMessage(AiRole.USER, "Salom"),
+                              AiMessage(AiRole.MODEL, "Assalomu alaykum"),
+                              AiMessage(AiRole.USER, "Qalaysan?")
+                          ),
+                          systemPrompt = "Sen yordamchisan"
+                      )
+                  )
+                  val json = JSONObject(body)
+                  val contents = json.getJSONArray("contents")
+                  assertEquals(3, contents.length())
+                  assertEquals("user", contents.getJSONObject(0).getString("role"))
+                  assertEquals("model", contents.getJSONObject(1).getString("role"))
+                  assertEquals(
+                      "Qalaysan?",
+                      contents.getJSONObject(2).getJSONArray("parts").getJSONObject(0).getString("text")
+                  )
+                  assertEquals(
+                      "Sen yordamchisan",
+                      json.getJSONObject("system_instruction").getJSONArray("parts")
+                          .getJSONObject(0).getString("text")
+                  )
+                  // Kalit so'rov tanasiga tushmasligi kerak.
+                  assertFalse(body.contains("SECRET"))
+              }
+
+              @Test
+              fun buildBodyWithoutSystemPromptOmitsField() {
+                  val body = GeminiJson.buildGenerateBody(
+                      AiRequest("k", "m", listOf(AiMessage(AiRole.USER, "Salom")))
+                  )
+                  assertFalse(JSONObject(body).has("system_instruction"))
+              }
+
+              @Test
+              fun parseSuccessJoinsPartsAndSkipsThoughts() {
+                  val body = """
+                      {"candidates":[{"content":{"role":"model","parts":[
+                        {"text":"fikr","thought":true},
+                        {"text":"Salom, "},
+                        {"text":"dunyo!"}
+                      ]},"finishReason":"STOP"}]}
+                  """.trimIndent()
+                  val outcome = GeminiJson.parseGenerateResponse(body)
+                  assertEquals("Salom, dunyo!", (outcome as AiOutcome.Success).value)
+              }
+
+              @Test
+              fun parseNoCandidatesIsEmptyResponse() {
+                  assertEquals(AiError.EmptyResponse, failure(GeminiJson.parseGenerateResponse("{}")))
+                  assertEquals(
+                      AiError.EmptyResponse,
+                      failure(GeminiJson.parseGenerateResponse("""{"candidates":[]}"""))
+                  )
+              }
+
+              @Test
+              fun parsePromptFeedbackBlockIsBlocked() {
+                  val body = """{"promptFeedback":{"blockReason":"SAFETY"}}"""
+                  assertEquals(AiError.Blocked, failure(GeminiJson.parseGenerateResponse(body)))
+              }
+
+              @Test
+              fun parseSafetyFinishWithoutTextIsBlocked() {
+                  val body = """{"candidates":[{"finishReason":"SAFETY"}]}"""
+                  assertEquals(AiError.Blocked, failure(GeminiJson.parseGenerateResponse(body)))
+              }
+
+              @Test
+              fun parseBlankTextIsEmptyResponse() {
+                  val body = """{"candidates":[{"content":{"parts":[{"text":"  "}]},"finishReason":"STOP"}]}"""
+                  assertEquals(AiError.EmptyResponse, failure(GeminiJson.parseGenerateResponse(body)))
+              }
+
+              @Test
+              fun parseMalformedJsonIsBadResponse() {
+                  assertEquals(AiError.BadResponse, failure(GeminiJson.parseGenerateResponse("<html>")))
+                  assertEquals(AiError.BadResponse, failure(GeminiJson.parseGenerateResponse("")))
+              }
+
+              @Test
+              fun mapHttpErrors() {
+                  val invalidKey =
+                      """{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}"""
+                  assertEquals(AiError.InvalidKey, GeminiJson.mapHttpError(400, invalidKey))
+                  assertEquals(AiError.InvalidKey, GeminiJson.mapHttpError(401, "{}"))
+                  assertTrue(GeminiJson.mapHttpError(403, """{"error":{"message":"denied"}}""") is AiError.PermissionDenied)
+                  assertEquals(AiError.ModelNotFound, GeminiJson.mapHttpError(404, "{}"))
+                  assertEquals(AiError.RateLimited, GeminiJson.mapHttpError(429, "{}"))
+                  assertEquals(AiError.Server(503), GeminiJson.mapHttpError(503, "oops"))
+                  assertTrue(GeminiJson.mapHttpError(400, "not json") is AiError.BadRequest)
+                  assertTrue(GeminiJson.mapHttpError(418, "") is AiError.Unknown)
+              }
+
+              @Test
+              fun normalizeModelAcceptsPrefixAndRejectsBadNames() {
+                  assertEquals("gemini-3.5-flash-lite", GeminiConfig.normalizeModel(" models/gemini-3.5-flash-lite "))
+                  assertNull(GeminiConfig.normalizeModel("bad name/../x"))
+                  assertNull(GeminiConfig.normalizeModel(""))
+              }
+          }
+          KAGE_EOF_44
+          note "app/src/test/java/com/kageai/app/ai/GeminiProviderTest.kt"
+          cat > "app/src/test/java/com/kageai/app/ai/GeminiProviderTest.kt" <<'KAGE_EOF_45'
+          package com.kageai.app.ai
+
+          import com.kageai.app.ai.api.AiError
+          import com.kageai.app.ai.api.AiMessage
+          import com.kageai.app.ai.api.AiOutcome
+          import com.kageai.app.ai.api.AiRequest
+          import com.kageai.app.ai.api.AiRole
+          import com.kageai.app.ai.gemini.GeminiProvider
+          import com.kageai.app.ai.gemini.HttpResult
+          import com.kageai.app.testutil.FakeTransport
+          import kotlinx.coroutines.test.runTest
+          import org.junit.Assert.assertEquals
+          import org.junit.Assert.assertFalse
+          import org.junit.Assert.assertTrue
+          import org.junit.Test
+          import java.net.SocketTimeoutException
+          import java.net.UnknownHostException
+
+          class GeminiProviderTest {
+
+              private val okBody = """{"candidates":[{"content":{"parts":[{"text":"Salom!"}]},"finishReason":"STOP"}]}"""
+
+              private fun request(key: String = "KEY123", model: String = "gemini-test") = AiRequest(
+                  apiKey = key,
+                  model = model,
+                  messages = listOf(AiMessage(AiRole.USER, "Salom")),
+                  systemPrompt = "tizim"
+              )
+
+              private fun provider(transport: FakeTransport) =
+                  GeminiProvider(transport, maxRetries = 2, retryDelayMs = 10)
+
+              @Test
+              fun generateSuccessUsesHeaderKeyAndCorrectUrl() = runTest {
+                  val transport = FakeTransport(HttpResult(200, okBody))
+                  val outcome = provider(transport).generate(request())
+
+                  assertEquals("Salom!", (outcome as AiOutcome.Success).value)
+                  val call = transport.calls.single()
+                  assertEquals("POST", call.method)
+                  assertEquals(
+                      "https://generativelanguage.googleapis.com/v1beta/models/gemini-test:generateContent",
+                      call.url
+                  )
+                  assertEquals("KEY123", call.headers["x-goog-api-key"])
+                  assertFalse(call.url.contains("KEY123"))
+                  assertFalse(call.body!!.contains("KEY123"))
+              }
+
+              @Test
+              fun retriesServerErrorThenSucceeds() = runTest {
+                  val transport = FakeTransport(HttpResult(503, "{}"), HttpResult(200, okBody))
+                  val outcome = provider(transport).generate(request())
+
+                  assertTrue(outcome is AiOutcome.Success)
+                  assertEquals(2, transport.calls.size)
+              }
+
+              @Test
+              fun doesNotRetryInvalidKey() = runTest {
+                  val transport = FakeTransport(HttpResult(401, "{}"))
+                  val outcome = provider(transport).generate(request())
+
+                  assertEquals(AiError.InvalidKey, (outcome as AiOutcome.Failure).error)
+                  assertEquals(1, transport.calls.size)
+              }
+
+              @Test
+              fun timeoutIsRetriedThenReported() = runTest {
+                  val transport = FakeTransport(
+                      SocketTimeoutException(), SocketTimeoutException(), SocketTimeoutException()
+                  )
+                  val outcome = provider(transport).generate(request())
+
+                  assertEquals(AiError.Timeout, (outcome as AiOutcome.Failure).error)
+                  assertEquals(3, transport.calls.size)
+              }
+
+              @Test
+              fun unknownHostMeansNoInternet() = runTest {
+                  val transport = FakeTransport(
+                      UnknownHostException(), UnknownHostException(), UnknownHostException()
+                  )
+                  val outcome = provider(transport).generate(request())
+                  assertEquals(AiError.NoInternet, (outcome as AiOutcome.Failure).error)
+              }
+
+              @Test
+              fun malformedSuccessBodyDoesNotCrashAndIsNotRetried() = runTest {
+                  val transport = FakeTransport(HttpResult(200, "<<<garbage"))
+                  val outcome = provider(transport).generate(request())
+
+                  assertEquals(AiError.BadResponse, (outcome as AiOutcome.Failure).error)
+                  assertEquals(1, transport.calls.size)
+              }
+
+              @Test
+              fun blankKeyFailsWithoutNetworkCall() = runTest {
+                  val transport = FakeTransport()
+                  val outcome = provider(transport).generate(request(key = "  "))
+
+                  assertEquals(AiError.NoApiKey, (outcome as AiOutcome.Failure).error)
+                  assertTrue(transport.calls.isEmpty())
+              }
+
+              @Test
+              fun invalidModelNameFailsWithoutNetworkCall() = runTest {
+                  val transport = FakeTransport()
+                  val outcome = provider(transport).generate(request(model = "../etc"))
+
+                  assertEquals(AiError.ModelNotFound, (outcome as AiOutcome.Failure).error)
+                  assertTrue(transport.calls.isEmpty())
+              }
+
+              @Test
+              fun validateUsesGetOnModelEndpoint() = runTest {
+                  val transport = FakeTransport(HttpResult(200, "{}"))
+                  val outcome = provider(transport).validate("KEY123", "gemini-test")
+
+                  assertTrue(outcome is AiOutcome.Success)
+                  val call = transport.calls.single()
+                  assertEquals("GET", call.method)
+                  assertEquals("https://generativelanguage.googleapis.com/v1beta/models/gemini-test", call.url)
+                  assertEquals("KEY123", call.headers["x-goog-api-key"])
+              }
+
+              @Test
+              fun validateReportsInvalidKey() = runTest {
+                  val body =
+                      """{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}"""
+                  val transport = FakeTransport(HttpResult(400, body))
+                  val outcome = provider(transport).validate("bad", "gemini-test")
+
+                  assertEquals(AiError.InvalidKey, (outcome as AiOutcome.Failure).error)
+              }
+          }
+          KAGE_EOF_45
+          note "app/src/test/java/com/kageai/app/data/ChatRepositoryTest.kt"
+          cat > "app/src/test/java/com/kageai/app/data/ChatRepositoryTest.kt" <<'KAGE_EOF_46'
+          package com.kageai.app.data
+
+          import com.kageai.app.data.repository.ChatRepositoryImpl
+          import com.kageai.app.domain.model.Role
+          import com.kageai.app.testutil.FakeChatDao
+          import kotlinx.coroutines.flow.first
+          import kotlinx.coroutines.test.runTest
+          import org.junit.Assert.assertEquals
+          import org.junit.Assert.assertFalse
+          import org.junit.Assert.assertTrue
+          import org.junit.Test
+
+          class ChatRepositoryTest {
+
+              private var clock = 1_000L
+              private val repo = ChatRepositoryImpl(FakeChatDao(), now = { clock++ })
+
+              @Test
+              fun savesMessagesAndReturnsThemInOrder() = runTest {
+                  val id = repo.createConversation("Sarlavha")
+                  repo.addMessage(id, Role.USER, "bir")
+                  repo.addMessage(id, Role.MODEL, "ikki")
+                  repo.addMessage(id, Role.USER, "uch")
+
+                  val messages = repo.getMessages(id)
+                  assertEquals(listOf("bir", "ikki", "uch"), messages.map { it.content })
+                  assertEquals(listOf(Role.USER, Role.MODEL, Role.USER), messages.map { it.role })
+                  assertTrue(messages.all { it.conversationId == id })
+                  assertTrue(messages.zipWithNext().all { (a, b) -> a.createdAt <= b.createdAt })
+              }
+
+              @Test
+              fun observeMessagesEmitsOnlyThatConversation() = runTest {
+                  val first = repo.createConversation("A")
+                  val second = repo.createConversation("B")
+                  repo.addMessage(first, Role.USER, "a1")
+                  repo.addMessage(second, Role.USER, "b1")
+
+                  assertEquals(listOf("a1"), repo.observeMessages(first).first().map { it.content })
+                  assertEquals(listOf("b1"), repo.observeMessages(second).first().map { it.content })
+              }
+
+              @Test
+              fun conversationsAreSortedByLatestActivity() = runTest {
+                  val first = repo.createConversation("A")
+                  val second = repo.createConversation("B")
+                  repo.addMessage(first, Role.USER, "yangi xabar")
+
+                  val ids = repo.observeConversations().first().map { it.id }
+                  assertEquals(listOf(first, second), ids)
+              }
+
+              @Test
+              fun deletingConversationRemovesItsMessages() = runTest {
+                  val id = repo.createConversation("A")
+                  repo.addMessage(id, Role.USER, "x")
+                  repo.deleteConversation(id)
+
+                  assertFalse(repo.conversationExists(id))
+                  assertTrue(repo.getMessages(id).isEmpty())
+                  assertTrue(repo.observeConversations().first().isEmpty())
+              }
+
+              @Test
+              fun unknownConversationDoesNotExist() = runTest {
+                  assertFalse(repo.conversationExists(999L))
+              }
+          }
+          KAGE_EOF_46
+          note "app/src/test/java/com/kageai/app/domain/ChatUseCasesTest.kt"
+          cat > "app/src/test/java/com/kageai/app/domain/ChatUseCasesTest.kt" <<'KAGE_EOF_47'
+          package com.kageai.app.domain
+
+          import com.kageai.app.ai.api.AiError
+          import com.kageai.app.ai.api.AiOutcome
+          import com.kageai.app.data.repository.ChatRepositoryImpl
+          import com.kageai.app.domain.model.Role
+          import com.kageai.app.domain.usecase.AddUserMessageUseCase
+          import com.kageai.app.domain.usecase.RequestAiReplyUseCase
+          import com.kageai.app.testutil.FakeAiRepository
+          import com.kageai.app.testutil.FakeChatDao
+          import kotlinx.coroutines.flow.first
+          import kotlinx.coroutines.test.runTest
+          import org.junit.Assert.assertEquals
+          import org.junit.Assert.assertTrue
+          import org.junit.Assert.fail
+          import org.junit.Test
+
+          class ChatUseCasesTest {
+
+              private var clock = 1L
+              private val chat = ChatRepositoryImpl(FakeChatDao(), now = { clock++ })
+              private val ai = FakeAiRepository()
+              private val addUserMessage = AddUserMessageUseCase(chat)
+              private val requestReply = RequestAiReplyUseCase(chat, ai)
+
+              @Test
+              fun addUserMessageCreatesConversationWithTitle() = runTest {
+                  val id = addUserMessage(null, "  Salom,   dunyo  ")
+
+                  val conversation = chat.observeConversations().first().single()
+                  assertEquals(id, conversation.id)
+                  assertEquals("Salom, dunyo", conversation.title)
+                  assertEquals(1, chat.getMessages(id).size)
+                  assertEquals(Role.USER, chat.getMessages(id).single().role)
+              }
+
+              @Test
+              fun addUserMessageReusesExistingConversation() = runTest {
+                  val id = addUserMessage(null, "bir")
+                  val same = addUserMessage(id, "ikki")
+
+                  assertEquals(id, same)
+                  assertEquals(2, chat.getMessages(id).size)
+              }
+
+              @Test
+              fun addUserMessageCreatesNewConversationIfOldWasDeleted() = runTest {
+                  val old = addUserMessage(null, "bir")
+                  chat.deleteConversation(old)
+
+                  val fresh = addUserMessage(old, "ikki")
+                  assertTrue(fresh != old)
+                  assertEquals(1, chat.getMessages(fresh).size)
+              }
+
+              @Test
+              fun addUserMessageRejectsBlankText() = runTest {
+                  try {
+                      addUserMessage(null, "   ")
+                      fail("IllegalArgumentException kutilgan edi")
+                  } catch (expected: IllegalArgumentException) {
+                      // to'g'ri
+                  }
+              }
+
+              @Test
+              fun titleIsTruncated() {
+                  val title = AddUserMessageUseCase.titleFrom("a".repeat(100))
+                  assertEquals(AddUserMessageUseCase.MAX_TITLE_CHARS + 1, title.length)
+                  assertTrue(title.endsWith("…"))
+              }
+
+              @Test
+              fun requestReplySavesModelMessage() = runTest {
+                  val id = addUserMessage(null, "Salom")
+                  ai.replies.addLast(AiOutcome.Success("Assalomu alaykum"))
+
+                  val outcome = requestReply(id)
+
+                  assertTrue(outcome is AiOutcome.Success)
+                  val messages = chat.getMessages(id)
+                  assertEquals(listOf(Role.USER, Role.MODEL), messages.map { it.role })
+                  assertEquals("Assalomu alaykum", messages.last().content)
+              }
+
+              @Test
+              fun requestReplyFailureSavesNothingAndReportsError() = runTest {
+                  val id = addUserMessage(null, "Salom")
+                  ai.replies.addLast(AiOutcome.Failure(AiError.NoInternet))
+
+                  val outcome = requestReply(id)
+
+                  assertEquals(AiError.NoInternet, (outcome as AiOutcome.Failure).error)
+                  assertEquals(1, chat.getMessages(id).size)
+              }
+
+              @Test
+              fun requestReplySendsOnlyLimitedContext() = runTest {
+                  val id = addUserMessage(null, "m0")
+                  repeat(40) { index ->
+                      chat.addMessage(id, if (index % 2 == 0) Role.MODEL else Role.USER, "m${index + 1}")
+                  }
+                  // Oxirgi xabar USER bo'lishi uchun:
+                  chat.addMessage(id, Role.USER, "oxirgi")
+
+                  requestReply(id)
+
+                  val context = ai.received.single()
+                  assertTrue(context.size <= 20)
+                  assertEquals("oxirgi", context.last().content)
+                  assertEquals(Role.USER, context.first().role)
+              }
+
+              @Test
+              fun requestReplyDoesNothingWhenLastMessageIsFromModel() = runTest {
+                  val id = addUserMessage(null, "Salom")
+                  chat.addMessage(id, Role.MODEL, "Javob")
+
+                  val outcome = requestReply(id)
+
+                  assertTrue(outcome is AiOutcome.Failure)
+                  assertTrue(ai.received.isEmpty())
+              }
+
+              @Test
+              fun replyIsDroppedIfConversationDeletedWhileWaiting() = runTest {
+                  val id = addUserMessage(null, "Salom")
+                  ai.beforeReply = { chat.deleteConversation(id) }
+
+                  val outcome = requestReply(id)
+
+                  assertTrue(outcome is AiOutcome.Success)
+                  assertTrue(chat.getMessages(id).isEmpty())
+              }
+          }
+          KAGE_EOF_47
+          note "app/src/test/java/com/kageai/app/domain/ContextWindowTest.kt"
+          cat > "app/src/test/java/com/kageai/app/domain/ContextWindowTest.kt" <<'KAGE_EOF_48'
+          package com.kageai.app.domain
+
+          import com.kageai.app.domain.chat.ContextWindow
+          import com.kageai.app.domain.model.Role
+          import com.kageai.app.testutil.message
+          import org.junit.Assert.assertEquals
+          import org.junit.Assert.assertTrue
+          import org.junit.Test
+
+          class ContextWindowTest {
+
+              @Test
+              fun limitsMessageCountAndKeepsNewest() {
+                  val history = (1L..30L).map { id ->
+                      message(id, if (id % 2L == 1L) Role.USER else Role.MODEL, "x")
+                  }
+                  val result = ContextWindow.select(history, maxMessages = 20)
+                  assertTrue(result.size <= 20)
+                  assertEquals(30L, result.last().id)
+                  assertEquals(Role.USER, result.first().role)
+              }
+
+              @Test
+              fun dropsLeadingModelMessages() {
+                  val history = listOf(
+                      message(1, Role.USER, "x"),
+                      message(2, Role.MODEL, "x"),
+                      message(3, Role.USER, "x"),
+                      message(4, Role.MODEL, "x"),
+                      message(5, Role.USER, "x")
+                  )
+                  val result = ContextWindow.select(history, maxMessages = 4)
+                  assertEquals(listOf(3L, 4L, 5L), result.map { it.id })
+              }
+
+              @Test
+              fun respectsCharacterBudget() {
+                  val text = "a".repeat(100)
+                  val history = listOf(
+                      message(1, Role.USER, text),
+                      message(2, Role.MODEL, text),
+                      message(3, Role.USER, text),
+                      message(4, Role.MODEL, text),
+                      message(5, Role.USER, text)
+                  )
+                  val result = ContextWindow.select(history, maxMessages = 20, maxChars = 250)
+                  assertEquals(listOf(5L), result.map { it.id })
+              }
+
+              @Test
+              fun alwaysKeepsNewestEvenIfTooLong() {
+                  val history = listOf(message(1, Role.USER, "a".repeat(500)))
+                  val result = ContextWindow.select(history, maxMessages = 20, maxChars = 100)
+                  assertEquals(1, result.size)
+              }
+
+              @Test
+              fun emptyHistoryGivesEmptyContext() {
+                  assertTrue(ContextWindow.select(emptyList()).isEmpty())
+              }
+          }
+          KAGE_EOF_48
+          note "app/src/test/java/com/kageai/app/domain/SettingsUseCasesTest.kt"
+          cat > "app/src/test/java/com/kageai/app/domain/SettingsUseCasesTest.kt" <<'KAGE_EOF_49'
+          package com.kageai.app.domain
+
+          import com.kageai.app.ai.api.AiError
+          import com.kageai.app.ai.api.AiOutcome
+          import com.kageai.app.domain.usecase.DeleteApiKeyUseCase
+          import com.kageai.app.domain.usecase.GetKeyStatusUseCase
+          import com.kageai.app.domain.usecase.KeyStatus
+          import com.kageai.app.domain.usecase.SaveApiKeyUseCase
+          import com.kageai.app.domain.usecase.SaveModelUseCase
+          import com.kageai.app.domain.usecase.ValidateStoredKeyUseCase
+          import com.kageai.app.domain.usecase.maskKey
+          import com.kageai.app.testutil.FakeAiRepository
+          import com.kageai.app.testutil.FakeApiKeyStore
+          import com.kageai.app.testutil.FakeModelStore
+          import kotlinx.coroutines.test.runTest
+          import org.junit.Assert.assertEquals
+          import org.junit.Assert.assertFalse
+          import org.junit.Assert.assertNull
+          import org.junit.Assert.assertTrue
+          import org.junit.Test
+
+          class SettingsUseCasesTest {
+
+              private val store = FakeApiKeyStore()
+              private val ai = FakeAiRepository()
+
+              @Test
+              fun savesKeyOnlyAfterSuccessfulValidationAndTrimsIt() = runTest {
+                  val outcome = SaveApiKeyUseCase(store, ai)("  AIzaSyExampleKey123  ")
+
+                  assertTrue(outcome is AiOutcome.Success)
+                  assertEquals("AIzaSyExampleKey123", store.key)
+                  assertEquals(listOf("AIzaSyExampleKey123"), ai.validatedKeys)
+              }
+
+              @Test
+              fun doesNotSaveInvalidKey() = runTest {
+                  ai.validateResult = AiOutcome.Failure(AiError.InvalidKey)
+
+                  val outcome = SaveApiKeyUseCase(store, ai)("bad-key")
+
+                  assertEquals(AiError.InvalidKey, (outcome as AiOutcome.Failure).error)
+                  assertNull(store.key)
+              }
+
+              @Test
+              fun blankKeyIsRejectedWithoutValidation() = runTest {
+                  val outcome = SaveApiKeyUseCase(store, ai)("   ")
+
+                  assertEquals(AiError.NoApiKey, (outcome as AiOutcome.Failure).error)
+                  assertTrue(ai.validatedKeys.isEmpty())
+              }
+
+              @Test
+              fun replacingKeyOverwritesOldOne() = runTest {
+                  val save = SaveApiKeyUseCase(store, ai)
+                  save("old-key-123456")
+                  save("new-key-654321")
+                  assertEquals("new-key-654321", store.key)
+              }
+
+              @Test
+              fun deleteRemovesKey() {
+                  store.key = "some-key-123456"
+                  DeleteApiKeyUseCase(store)()
+
+                  assertNull(store.key)
+                  assertEquals(1, store.clearCalls)
+                  assertEquals(KeyStatus.Missing, GetKeyStatusUseCase(store)())
+              }
+
+              @Test
+              fun statusShowsMaskedKeyNeverFullKey() {
+                  store.key = "AIzaSyABCDEFGH1234"
+                  val status = GetKeyStatusUseCase(store)() as KeyStatus.Saved
+
+                  assertFalse(status.masked.contains("ABCDEFGH"))
+                  assertTrue(status.masked.startsWith("AIza"))
+                  assertTrue(status.masked.endsWith("1234"))
+                  assertEquals("••••", maskKey("short"))
+              }
+
+              @Test
+              fun validateStoredKeyWithoutKeyReportsNoApiKey() = runTest {
+                  val outcome = ValidateStoredKeyUseCase(store, ai)()
+                  assertEquals(AiError.NoApiKey, (outcome as AiOutcome.Failure).error)
+              }
+
+              @Test
+              fun validateStoredKeyUsesSavedKey() = runTest {
+                  store.key = "saved-key-123456"
+                  val outcome = ValidateStoredKeyUseCase(store, ai)()
+
+                  assertTrue(outcome is AiOutcome.Success)
+                  assertEquals(listOf("saved-key-123456"), ai.validatedKeys)
+              }
+
+              @Test
+              fun saveModelValidatesAndNormalizes() {
+                  val models = FakeModelStore()
+                  val save = SaveModelUseCase(models)
+
+                  assertTrue(save("models/gemini-test"))
+                  assertEquals("gemini-test", models.model)
+
+                  assertFalse(save("noto'g'ri nom"))
+                  assertEquals("gemini-test", models.model)
+
+                  assertTrue(save("   "))
+                  assertEquals("default-model", models.model)
+              }
+          }
+          KAGE_EOF_49
+          note "app/src/test/java/com/kageai/app/presentation/ChatViewModelTest.kt"
+          cat > "app/src/test/java/com/kageai/app/presentation/ChatViewModelTest.kt" <<'KAGE_EOF_50'
+          package com.kageai.app.presentation
+
+          import com.kageai.app.ai.api.AiError
+          import com.kageai.app.ai.api.AiOutcome
+          import com.kageai.app.data.repository.ChatRepositoryImpl
+          import com.kageai.app.domain.model.Role
+          import com.kageai.app.domain.usecase.AddUserMessageUseCase
+          import com.kageai.app.domain.usecase.ObserveMessagesUseCase
+          import com.kageai.app.domain.usecase.RequestAiReplyUseCase
+          import com.kageai.app.presentation.chat.ChatViewModel
+          import com.kageai.app.testutil.FakeAiRepository
+          import com.kageai.app.testutil.FakeChatDao
+          import com.kageai.app.testutil.MainDispatcherRule
+          import kotlinx.coroutines.CompletableDeferred
+          import kotlinx.coroutines.flow.first
+          import kotlinx.coroutines.test.advanceUntilIdle
+          import kotlinx.coroutines.test.runTest
+          import org.junit.Assert.assertEquals
+          import org.junit.Assert.assertFalse
+          import org.junit.Assert.assertNotNull
+          import org.junit.Assert.assertNull
+          import org.junit.Assert.assertTrue
+          import org.junit.Before
+          import org.junit.Rule
+          import org.junit.Test
+
+          class ChatViewModelTest {
+
+              @get:Rule
+              val mainRule = MainDispatcherRule()
+
+              private var clock = 1L
+              private val chat = ChatRepositoryImpl(FakeChatDao(), now = { clock++ })
+              private val ai = FakeAiRepository()
+              private lateinit var viewModel: ChatViewModel
+
+              @Before
+              fun setUp() {
+                  // ViewModel Main dispatcher o'rnatilgandan KEYIN yaratilishi shart.
+                  viewModel = ChatViewModel(
+                      observeMessages = ObserveMessagesUseCase(chat),
+                      addUserMessage = AddUserMessageUseCase(chat),
+                      requestAiReply = RequestAiReplyUseCase(chat, ai)
+                  )
+              }
+
+              @Test
+              fun sendingMessageStoresUserAndAiMessages() = runTest {
+                  ai.replies.addLast(AiOutcome.Success("Salom!"))
+
+                  viewModel.onInputChange("Assalomu alaykum")
+                  viewModel.onSend()
+                  advanceUntilIdle()
+
+                  val state = viewModel.uiState.value
+                  assertNotNull(state.conversationId)
+                  assertEquals(listOf(Role.USER, Role.MODEL), state.messages.map { it.role })
+                  assertEquals(listOf("Assalomu alaykum", "Salom!"), state.messages.map { it.content })
+                  assertEquals("", state.input)
+                  assertFalse(state.isSending)
+                  assertFalse(state.isBusy)
+                  assertNull(state.error)
+              }
+
+              @Test
+              fun emptyInputIsIgnored() = runTest {
+                  viewModel.onInputChange("   ")
+                  viewModel.onSend()
+                  advanceUntilIdle()
+
+                  assertTrue(viewModel.uiState.value.messages.isEmpty())
+                  assertTrue(ai.received.isEmpty())
+              }
+
+              @Test
+              fun showsLoadingAndIgnoresDuplicateSendWhileWaiting() = runTest {
+                  val gate = CompletableDeferred<AiOutcome<String>>()
+                  ai.gate = gate
+
+                  viewModel.onInputChange("Birinchi")
+                  viewModel.onSend()
+                  advanceUntilIdle()
+
+                  val waiting = viewModel.uiState.value
+                  assertTrue(waiting.isSending)
+                  assertTrue(waiting.isBusy)
+                  assertEquals(1, waiting.messages.size)
+
+                  // Javob kelguncha ikkinchi yuborish e'tiborga olinmaydi.
+                  viewModel.onInputChange("Ikkinchi")
+                  viewModel.onSend()
+                  advanceUntilIdle()
+                  assertEquals(1, viewModel.uiState.value.messages.size)
+                  assertEquals("Ikkinchi", viewModel.uiState.value.input)
+                  assertEquals(1, ai.received.size)
+
+                  gate.complete(AiOutcome.Success("Javob"))
+                  advanceUntilIdle()
+
+                  val done = viewModel.uiState.value
+                  assertFalse(done.isSending)
+                  assertEquals(2, done.messages.size)
+              }
+
+              @Test
+              fun errorIsShownAndRetryDoesNotDuplicateUserMessage() = runTest {
+                  ai.replies.addLast(AiOutcome.Failure(AiError.NoInternet))
+                  ai.replies.addLast(AiOutcome.Success("Endi ishladi"))
+
+                  viewModel.onInputChange("Salom")
+                  viewModel.onSend()
+                  advanceUntilIdle()
+
+                  val failed = viewModel.uiState.value
+                  assertEquals(AiError.NoInternet, failed.error)
+                  assertTrue(failed.canRetry)
+                  assertEquals(1, failed.messages.size)
+
+                  viewModel.onRetry()
+                  advanceUntilIdle()
+
+                  val recovered = viewModel.uiState.value
+                  assertNull(recovered.error)
+                  assertEquals(listOf(Role.USER, Role.MODEL), recovered.messages.map { it.role })
+                  assertEquals(2, ai.received.size)
+                  assertEquals(1, ai.received.last().size)
+              }
+
+              @Test
+              fun missingKeyErrorIsExposedToUi() = runTest {
+                  ai.replies.addLast(AiOutcome.Failure(AiError.NoApiKey))
+
+                  viewModel.onInputChange("Salom")
+                  viewModel.onSend()
+                  advanceUntilIdle()
+
+                  assertEquals(AiError.NoApiKey, viewModel.uiState.value.error)
+              }
+
+              @Test
+              fun newConversationResetsScreenAndStartsSeparateConversation() = runTest {
+                  viewModel.onInputChange("Birinchi suhbat")
+                  viewModel.onSend()
+                  advanceUntilIdle()
+                  val firstId = viewModel.uiState.value.conversationId
+
+                  viewModel.onNewConversation()
+                  advanceUntilIdle()
+                  assertNull(viewModel.uiState.value.conversationId)
+                  assertTrue(viewModel.uiState.value.messages.isEmpty())
+
+                  viewModel.onInputChange("Ikkinchi suhbat")
+                  viewModel.onSend()
+                  advanceUntilIdle()
+
+                  assertTrue(viewModel.uiState.value.conversationId != firstId)
+                  assertEquals(2, chat.observeConversations().first().size)
+              }
+
+              @Test
+              fun openingOldConversationShowsItsMessages() = runTest {
+                  viewModel.onInputChange("Eski suhbat")
+                  viewModel.onSend()
+                  advanceUntilIdle()
+                  val id = viewModel.uiState.value.conversationId!!
+
+                  viewModel.onNewConversation()
+                  viewModel.onOpenConversation(id)
+                  advanceUntilIdle()
+
+                  val state = viewModel.uiState.value
+                  assertEquals(id, state.conversationId)
+                  assertEquals(2, state.messages.size)
+              }
+
+              @Test
+              fun deletingOpenConversationResetsChat() = runTest {
+                  viewModel.onInputChange("O'chiriladigan")
+                  viewModel.onSend()
+                  advanceUntilIdle()
+                  val id = viewModel.uiState.value.conversationId!!
+
+                  chat.deleteConversation(id)
+                  viewModel.onConversationDeleted(id)
+                  advanceUntilIdle()
+
+                  assertNull(viewModel.uiState.value.conversationId)
+                  assertTrue(viewModel.uiState.value.messages.isEmpty())
+              }
+
+              @Test
+              fun inputIsLimitedInLength() = runTest {
+                  viewModel.onInputChange("a".repeat(ChatViewModel.MAX_INPUT_CHARS + 500))
+                  advanceUntilIdle()
+                  assertEquals(ChatViewModel.MAX_INPUT_CHARS, viewModel.uiState.value.input.length)
+              }
+          }
+          KAGE_EOF_50
+          note "app/src/test/java/com/kageai/app/presentation/SettingsViewModelTest.kt"
+          cat > "app/src/test/java/com/kageai/app/presentation/SettingsViewModelTest.kt" <<'KAGE_EOF_51'
+          package com.kageai.app.presentation
+
+          import com.kageai.app.ai.api.AiError
+          import com.kageai.app.ai.api.AiOutcome
+          import com.kageai.app.domain.usecase.DeleteApiKeyUseCase
+          import com.kageai.app.domain.usecase.GetKeyStatusUseCase
+          import com.kageai.app.domain.usecase.GetModelUseCase
+          import com.kageai.app.domain.usecase.KeyStatus
+          import com.kageai.app.domain.usecase.SaveApiKeyUseCase
+          import com.kageai.app.domain.usecase.SaveModelUseCase
+          import com.kageai.app.domain.usecase.ValidateStoredKeyUseCase
+          import com.kageai.app.presentation.settings.SettingsMessage
+          import com.kageai.app.presentation.settings.SettingsViewModel
+          import com.kageai.app.testutil.FakeAiRepository
+          import com.kageai.app.testutil.FakeApiKeyStore
+          import com.kageai.app.testutil.FakeModelStore
+          import com.kageai.app.testutil.MainDispatcherRule
+          import kotlinx.coroutines.CompletableDeferred
+          import kotlinx.coroutines.test.advanceUntilIdle
+          import kotlinx.coroutines.test.runTest
+          import org.junit.Assert.assertEquals
+          import org.junit.Assert.assertFalse
+          import org.junit.Assert.assertNull
+          import org.junit.Assert.assertTrue
+          import org.junit.Before
+          import org.junit.Rule
+          import org.junit.Test
+
+          class SettingsViewModelTest {
+
+              @get:Rule
+              val mainRule = MainDispatcherRule()
+
+              private val keys = FakeApiKeyStore()
+              private val models = FakeModelStore()
+              private val ai = FakeAiRepository()
+              private lateinit var viewModel: SettingsViewModel
+
+              @Before
+              fun setUp() {
+                  // ViewModel Main dispatcher o'rnatilgandan KEYIN yaratilishi shart.
+                  viewModel = SettingsViewModel(
+                      getKeyStatus = GetKeyStatusUseCase(keys),
+                      saveApiKey = SaveApiKeyUseCase(keys, ai),
+                      validateStoredKey = ValidateStoredKeyUseCase(keys, ai),
+                      deleteApiKey = DeleteApiKeyUseCase(keys),
+                      getModel = GetModelUseCase(models),
+                      saveModel = SaveModelUseCase(models)
+                  )
+              }
+
+              @Test
+              fun initialStateShowsMissingKeyAndCurrentModel() {
+                  val state = viewModel.uiState.value
+                  assertEquals(KeyStatus.Missing, state.keyStatus)
+                  assertEquals("default-model", state.model)
+              }
+
+              @Test
+              fun savingValidKeyStoresItAndClearsInput() = runTest {
+                  viewModel.onKeyInputChange("AIzaSyExampleKey123")
+                  viewModel.onSaveKey()
+                  advanceUntilIdle()
+
+                  val state = viewModel.uiState.value
+                  assertEquals("AIzaSyExampleKey123", keys.key)
+                  assertTrue(state.keyStatus is KeyStatus.Saved)
+                  assertEquals("", state.keyInput)
+                  assertEquals(SettingsMessage.KeySaved, state.message)
+                  assertFalse(state.isBusy)
+              }
+
+              @Test
+              fun invalidKeyIsNotSavedAndErrorIsShown() = runTest {
+                  ai.validateResult = AiOutcome.Failure(AiError.InvalidKey)
+
+                  viewModel.onKeyInputChange("bad")
+                  viewModel.onSaveKey()
+                  advanceUntilIdle()
+
+                  val state = viewModel.uiState.value
+                  assertNull(keys.key)
+                  assertEquals(SettingsMessage.Failure(AiError.InvalidKey), state.message)
+                  assertEquals(KeyStatus.Missing, state.keyStatus)
+              }
+
+              @Test
+              fun blankKeyShowsNoApiKeyError() = runTest {
+                  viewModel.onSaveKey()
+                  advanceUntilIdle()
+
+                  assertEquals(SettingsMessage.Failure(AiError.NoApiKey), viewModel.uiState.value.message)
+                  assertTrue(ai.validatedKeys.isEmpty())
+              }
+
+              @Test
+              fun secondSaveWhileBusyIsIgnored() = runTest {
+                  val gate = CompletableDeferred<AiOutcome<Unit>>()
+                  ai.validateGate = gate
+
+                  viewModel.onKeyInputChange("first-key-123456")
+                  viewModel.onSaveKey()
+                  advanceUntilIdle()
+                  assertTrue(viewModel.uiState.value.isBusy)
+
+                  viewModel.onSaveKey()
+                  advanceUntilIdle()
+                  assertEquals(1, ai.validatedKeys.size)
+
+                  gate.complete(AiOutcome.Success(Unit))
+                  advanceUntilIdle()
+                  assertFalse(viewModel.uiState.value.isBusy)
+                  assertEquals("first-key-123456", keys.key)
+              }
+
+              @Test
+              fun checkingStoredKeyReportsResult() = runTest {
+                  keys.key = "stored-key-123456"
+
+                  viewModel.onCheckStoredKey()
+                  advanceUntilIdle()
+                  assertEquals(SettingsMessage.KeyValid, viewModel.uiState.value.message)
+
+                  ai.validateResult = AiOutcome.Failure(AiError.RateLimited)
+                  viewModel.onCheckStoredKey()
+                  advanceUntilIdle()
+                  assertEquals(SettingsMessage.Failure(AiError.RateLimited), viewModel.uiState.value.message)
+              }
+
+              @Test
+              fun deletingKeyClearsStatus() {
+                  keys.key = "stored-key-123456"
+
+                  viewModel.onDeleteKey()
+
+                  assertNull(keys.key)
+                  assertEquals(KeyStatus.Missing, viewModel.uiState.value.keyStatus)
+                  assertEquals(SettingsMessage.KeyDeleted, viewModel.uiState.value.message)
+              }
+
+              @Test
+              fun modelValidation() {
+                  viewModel.onModelInputChange("gemini-test")
+                  viewModel.onSaveModel()
+                  assertEquals("gemini-test", models.model)
+                  assertEquals(SettingsMessage.ModelSaved, viewModel.uiState.value.message)
+
+                  viewModel.onModelInputChange("noto'g'ri nom")
+                  viewModel.onSaveModel()
+                  assertEquals("gemini-test", models.model)
+                  assertEquals(SettingsMessage.ModelInvalid, viewModel.uiState.value.message)
+              }
+          }
+          KAGE_EOF_51
+          note "app/src/test/java/com/kageai/app/testutil/Fakes.kt"
+          cat > "app/src/test/java/com/kageai/app/testutil/Fakes.kt" <<'KAGE_EOF_52'
+          package com.kageai.app.testutil
+
+          import com.kageai.app.ai.api.AiOutcome
+          import com.kageai.app.ai.gemini.HttpResult
+          import com.kageai.app.ai.gemini.HttpTransport
+          import com.kageai.app.domain.model.Message
+          import com.kageai.app.domain.model.Role
+          import com.kageai.app.domain.repository.AiRepository
+          import com.kageai.app.domain.repository.ApiKeyStore
+          import com.kageai.app.domain.repository.ModelStore
+          import com.kageai.app.memory.ChatDao
+          import com.kageai.app.memory.ConversationEntity
+          import com.kageai.app.memory.MessageEntity
+          import kotlinx.coroutines.CompletableDeferred
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.ExperimentalCoroutinesApi
+          import kotlinx.coroutines.flow.Flow
+          import kotlinx.coroutines.flow.MutableStateFlow
+          import kotlinx.coroutines.flow.map
+          import kotlinx.coroutines.test.TestDispatcher
+          import kotlinx.coroutines.test.UnconfinedTestDispatcher
+          import kotlinx.coroutines.test.resetMain
+          import kotlinx.coroutines.test.setMain
+          import org.junit.rules.TestWatcher
+          import org.junit.runner.Description
+
+          @OptIn(ExperimentalCoroutinesApi::class)
+          class MainDispatcherRule(
+              private val dispatcher: TestDispatcher = UnconfinedTestDispatcher()
+          ) : TestWatcher() {
+              override fun starting(description: Description) {
+                  Dispatchers.setMain(dispatcher)
+              }
+
+              override fun finished(description: Description) {
+                  Dispatchers.resetMain()
+              }
+          }
+
+          /** Xotiradagi DAO: Room'ning asosiy xatti-harakatini (tartib, cascade, FK) taqlid qiladi. */
+          class FakeChatDao : ChatDao {
+              private val conversations = MutableStateFlow<List<ConversationEntity>>(emptyList())
+              private val messages = MutableStateFlow<List<MessageEntity>>(emptyList())
+              private var nextConversationId = 1L
+              private var nextMessageId = 1L
+
+              private fun sortedMessages(list: List<MessageEntity>, conversationId: Long): List<MessageEntity> =
+                  list.filter { it.conversationId == conversationId }
+                      .sortedWith(compareBy<MessageEntity>({ it.createdAt }, { it.id }))
+
+              override fun observeConversations(): Flow<List<ConversationEntity>> =
+                  conversations.map { list ->
+                      list.sortedWith(
+                          compareByDescending<ConversationEntity> { it.updatedAt }.thenByDescending { it.id }
+                      )
+                  }
+
+              override fun observeMessages(conversationId: Long): Flow<List<MessageEntity>> =
+                  messages.map { sortedMessages(it, conversationId) }
+
+              override suspend fun getMessages(conversationId: Long): List<MessageEntity> =
+                  sortedMessages(messages.value, conversationId)
+
+              override suspend fun getConversation(conversationId: Long): ConversationEntity? =
+                  conversations.value.firstOrNull { it.id == conversationId }
+
+              override suspend fun insertConversation(conversation: ConversationEntity): Long {
+                  val id = nextConversationId++
+                  conversations.value = conversations.value + conversation.copy(id = id)
+                  return id
+              }
+
+              override suspend fun insertMessage(message: MessageEntity): Long {
+                  check(conversations.value.any { it.id == message.conversationId }) { "FOREIGN KEY constraint failed" }
+                  val id = nextMessageId++
+                  messages.value = messages.value + message.copy(id = id)
+                  return id
+              }
+
+              override suspend fun touchConversation(conversationId: Long, time: Long) {
+                  conversations.value = conversations.value.map {
+                      if (it.id == conversationId) it.copy(updatedAt = time) else it
+                  }
+              }
+
+              override suspend fun deleteConversation(conversationId: Long) {
+                  conversations.value = conversations.value.filterNot { it.id == conversationId }
+                  messages.value = messages.value.filterNot { it.conversationId == conversationId }
+              }
+          }
+
+          class FakeApiKeyStore(var key: String? = null) : ApiKeyStore {
+              var clearCalls = 0
+              override fun get(): String? = key
+              override fun save(key: String) {
+                  this.key = key
+              }
+
+              override fun clear() {
+                  clearCalls++
+                  key = null
+              }
+          }
+
+          class FakeModelStore(private val default: String = "default-model") : ModelStore {
+              var model: String = default
+              override fun get(): String = model
+              override fun set(model: String) {
+                  this.model = model
+              }
+
+              override fun reset() {
+                  model = default
+              }
+          }
+
+          class FakeAiRepository : AiRepository {
+              val replies = ArrayDeque<AiOutcome<String>>()
+              val received = mutableListOf<List<Message>>()
+              var gate: CompletableDeferred<AiOutcome<String>>? = null
+              var beforeReply: (suspend () -> Unit)? = null
+
+              var validateResult: AiOutcome<Unit> = AiOutcome.Success(Unit)
+              var validateGate: CompletableDeferred<AiOutcome<Unit>>? = null
+              val validatedKeys = mutableListOf<String>()
+
+              override suspend fun generateReply(history: List<Message>): AiOutcome<String> {
+                  received.add(history)
+                  beforeReply?.invoke()
+                  val pending = gate
+                  if (pending != null) return pending.await()
+                  return if (replies.isEmpty()) AiOutcome.Success("Javob") else replies.removeFirst()
+              }
+
+              override suspend fun validateKey(apiKey: String): AiOutcome<Unit> {
+                  validatedKeys.add(apiKey)
+                  val pending = validateGate
+                  if (pending != null) return pending.await()
+                  return validateResult
+              }
+          }
+
+          /** Skriptlangan HTTP javoblari/xatolari bilan soxta transport. */
+          class FakeTransport(vararg script: Any) : HttpTransport {
+              data class Call(
+                  val method: String,
+                  val url: String,
+                  val headers: Map<String, String>,
+                  val body: String?
+              )
+
+              private val queue = ArrayDeque<Any>(script.toList())
+              val calls = mutableListOf<Call>()
+
+              override suspend fun execute(
+                  method: String,
+                  url: String,
+                  headers: Map<String, String>,
+                  body: String?
+              ): HttpResult {
+                  calls.add(Call(method, url, headers, body))
+                  check(queue.isNotEmpty()) { "Skriptda javob qolmadi" }
+                  return when (val item = queue.removeFirst()) {
+                      is HttpResult -> item
+                      is Throwable -> throw item
+                      else -> error("Noto'g'ri skript elementi")
+                  }
+              }
+          }
+
+          fun message(id: Long, role: Role, text: String, conversationId: Long = 1L) =
+              Message(id = id, conversationId = conversationId, role = role, content = text, createdAt = id)
+          KAGE_EOF_52
+          note "build.gradle.kts"
+          cat > "build.gradle.kts" <<'KAGE_EOF_53'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.20" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.20" apply false
+              id("com.google.devtools.ksp") version "2.0.20-1.0.25" apply false
+          }
+          KAGE_EOF_53
+          note "docs/ARCHITECTURE.md"
+          cat > "docs/ARCHITECTURE.md" <<'KAGE_EOF_54'
+          # KAGE AI tuzilmasi
+
+          Bitta modul (`app`), ichida paketlar vazifasiga qarab ajratilgan:
+
+          | Paket | Vazifa | Holat |
+          |---|---|---|
+          | `KageApp.kt`, `MainActivity.kt` | Kirish nuqtasi | Tayyor |
+          | `di/` | Qo'lda DI konteyner (`AppContainer`) | Tayyor |
+          | `domain/` | Modellar, repository interfeyslari, use-case'lar, `ContextWindow` | Tayyor |
+          | `data/` | Repository implementatsiyalari, Keystore, tarmoq tekshiruvi | Tayyor |
+          | `ai/api` | `AiProvider` interfeysi va umumiy tiplar (`AiError`, `AiOutcome`) | Tayyor (2-bosqich) |
+          | `ai/gemini` | `GeminiProvider` (REST, `HttpURLConnection`) | Tayyor (2-bosqich) |
+          | `memory/` | Room: suhbatlar va xabarlar bazasi | Tayyor (2-bosqich) |
+          | `presentation/` | Compose ekranlar: bosh, chat, tarix, sozlamalar | Tayyor |
+          | `voice/`, `character/`, `overlay/` | Keyingi bosqichlar | Bo'sh |
+
+          ## Qatlamlar va bog'liqlik yo'nalishi
+
+          ```
+          presentation  ->  domain  <-  data  ->  ai, memory
+          ```
+
+          - `presentation` faqat use-case'larni biladi (Room yoki HTTP'ni bilmaydi).
+          - `domain` Android'ga bog'liq emas (faqat `ai.api` dagi umumiy tiplar ishlatiladi).
+          - `data` interfeyslarni amalga oshiradi va `ai`, `memory`ni bog'laydi.
+
+          ## Yangi AI provayder qo'shish (Groq, OpenRouter)
+
+          1. `ai/<nom>/` ichida `AiProvider` interfeysini amalga oshiring.
+          2. `AppContainer`da `aiProvider` o'rniga yangisini (yoki tanlovchini) bering.
+          3. Kalit saqlash va chat qismlari o'zgarmaydi.
+
+          ## Kontekst nazorati
+
+          `domain/chat/ContextWindow` AI'ga faqat oxirgi 20 ta xabar va ~12 000 belgigacha
+          bo'lgan qismni yuboradi. Suhbat foydalanuvchi xabaridan boshlanadi.
+
+          ## Ma'lumotlar bazasi migratsiyasi
+
+          - `KageDatabase` versiyasi: 1. `exportSchema = true`, sxemalar `app/schemas/` ichiga yoziladi.
+          - Sxema o'zgarsa: `version` ni oshiring, `KageDatabase.MIGRATIONS` ga `Migration(from, to)` qo'shing.
+            `fallbackToDestructiveMigration()` ishlatilmaydi, shuning uchun tarix yo'qolmaydi.
+          KAGE_EOF_54
+          note "docs/SECURITY.md"
+          cat > "docs/SECURITY.md" <<'KAGE_EOF_55'
+          # API kalit xavfsizligi
+
+          ## Nima qilinadi
+
+          - Kalitni foydalanuvchi ilovaning o'zida kiritadi. U kodda, repozitoriyada,
+            workflow faylida va loglarda yo'q.
+          - Kalit qurilmada **AES-256-GCM** bilan shifrlanadi. Shifrlash kaliti
+            **Android Keystore** ichida turadi va qurilmadan chiqmaydi. Shifrlangan matn
+            ilovaning shaxsiy `SharedPreferences` faylida saqlanadi.
+          - Kalit faqat Google Gemini serveriga (`generativelanguage.googleapis.com`)
+            `x-goog-api-key` sarlavhasida yuboriladi (URL ichida emas, shuning uchun
+            server yoki proksi loglariga URL orqali tushmaydi).
+          - Foydalanuvchi kalitni istalgan vaqtda almashtirishi yoki o'chirishi mumkin.
+            O'chirilganda shifrlangan matn ham, Keystore kaliti ham o'chiriladi.
+          - Ilova `allowBackup=false`, ya'ni kalit Android zaxira nusxasiga tushmaydi.
+
+          ## Cheklov (muhim)
+
+          Keystore **qurilmadagi saqlashni** himoya qiladi (boshqa ilovalar fayl ichidan
+          kalitni o'qiy olmaydi). Lekin Android mijoz ilovasida ishlatiladigan API kalitini
+          **mutlaq maxfiy qila olmaydi**:
+
+          - Root qilingan qurilmada yoki ilova jarayoniga ulangan vosita bilan kalit
+            ishlatilish paytida xotiradan olinishi mumkin.
+          - Telefon egasi o'z kalitini o'zi ko'ra oladi (u o'zi kiritgan).
+
+          Shuning uchun: kalitni Google AI Studio'da faqat KAGE AI uchun alohida
+          yarating, kerak bo'lsa cheklang va qurilma yo'qolsa darhol o'chiring (revoke).
+
+          ## Maxfiylik
+
+          - Chat tarixi faqat qurilmadagi Room bazasida saqlanadi.
+          - Internetga barcha xabarlar avtomatik yuborilmaydi: har bir AI so'rovida faqat
+            oxirgi suhbatning cheklangan konteksti (oxirgi 20 xabar, ~12 000 belgigacha) ketadi.
+          - Gemini bepul tarifida Google so'rov matnini o'z mahsulotlarini yaxshilash uchun
+            ishlatishi mumkin. Maxfiy ma'lumot yozmang.
+          KAGE_EOF_55
+          echo "Jami 55 ta fayl yozildi."
+
+      - name: JDK 17 o'rnatish
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Gradle 8.7 o'rnatish
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: 3. Unit testlar
+        id: unit_tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          gradle testDebugUnitTest --stacktrace 2>&1 | tee "$RUNNER_TEMP/logs/unit.log"
+
+      - name: 4. Debug APK yig'ish
+        id: assemble
+        run: |
+          gradle assembleDebug --stacktrace 2>&1 | tee "$RUNNER_TEMP/logs/assemble.log"
+          ls -lh app/build/outputs/apk/debug/
+          test -f app/build/outputs/apk/debug/app-debug.apk
+
+      - name: 5. Instrumented testlarni kompilyatsiya qilish
+        id: androidtest_compile
+        run: |
+          gradle assembleDebugAndroidTest --stacktrace 2>&1 | tee "$RUNNER_TEMP/logs/androidtest.log"
+
+      - name: 6. O'zgarishlarni commit qilish
+        id: commit
+        if: steps.check.outputs.apply == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "O'zgarish yo'q, commit kerak emas."
+          else
+            git commit -m "KAGE AI: 2-bosqich - AI chat (Gemini, Room, sozlamalar)"
+            git push origin HEAD:"${GITHUB_REF_NAME}"
+          fi
+
+      - name: 7. APK ni yuklash
+        id: upload_apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: kage-ai-stage2-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Test hisobotlarini yuklash
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kage-ai-unit-test-reports
+          path: |
+            app/build/reports/tests
+            app/build/test-results
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Natija xulosasi
+        if: always()
+        env:
+          O_CHECK: ${{ steps.check.outcome }}
+          O_UNPACK: ${{ steps.unpack.outcome }}
+          O_UNIT: ${{ steps.unit_tests.outcome }}
+          O_ASSEMBLE: ${{ steps.assemble.outcome }}
+          O_ATC: ${{ steps.androidtest_compile.outcome }}
+          O_COMMIT: ${{ steps.commit.outcome }}
+          O_UPLOAD: ${{ steps.upload_apk.outcome }}
+        run: |
+          label() {
+            case "$1" in
+              success) echo "✅ muvaffaqiyatli" ;;
+              failure) echo "❌ XATO" ;;
+              skipped) echo "⏭ o'tkazib yuborildi" ;;
+              cancelled) echo "⏹ bekor qilindi" ;;
+              *) echo "$1" ;;
+            esac
+          }
+          names=("Mavjud loyihani tekshirish" "Fayllarni yaratish" "Unit testlar" "Debug APK yig'ish" "Instrumented testlarni kompilyatsiya" "Git commit/push" "APK ni yuklash")
+          outs=("$O_CHECK" "$O_UNPACK" "$O_UNIT" "$O_ASSEMBLE" "$O_ATC" "$O_COMMIT" "$O_UPLOAD")
+          logs=("" "" "unit.log" "assemble.log" "androidtest.log" "" "")
+          {
+            echo "## KAGE AI - 2-bosqich natijasi"
+            echo
+            echo "| Bosqich | Holat |"
+            echo "|---|---|"
+            for i in "${!names[@]}"; do
+              echo "| ${names[$i]} | $(label "${outs[$i]}") |"
+            done
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          python3 - <<'PYEOF' >> "$GITHUB_STEP_SUMMARY"
+          import glob
+          import xml.etree.ElementTree as ET
+
+          files = sorted(glob.glob("app/build/test-results/testDebugUnitTest/*.xml"))
+          if not files:
+              print("**Unit testlar:** natija fayllari topilmadi (test bosqichi bajarilmagan yoki xato bilan to'xtagan).")
+          else:
+              total = failed = skipped = 0
+              rows = []
+              for path in files:
+                  suite = ET.parse(path).getroot()
+                  tests = int(suite.get("tests", 0))
+                  fails = int(suite.get("failures", 0)) + int(suite.get("errors", 0))
+                  skips = int(suite.get("skipped", 0))
+                  total += tests
+                  failed += fails
+                  skipped += skips
+                  rows.append((suite.get("name", path), tests, fails, skips))
+              print("### Haqiqatan bajarilgan unit testlar")
+              print()
+              print("Jami: **%d**, muvaffaqiyatsiz: **%d**, o'tkazib yuborilgan: **%d**" % (total, failed, skipped))
+              print()
+              print("| Test sinfi | Testlar | Xato | O'tkazilgan |")
+              print("|---|---|---|---|")
+              for name, tests, fails, skips in rows:
+                  print("| %s | %d | %d | %d |" % (name, tests, fails, skips))
+          PYEOF
+
+          for i in "${!names[@]}"; do
+            if [ "${outs[$i]}" = "failure" ]; then
+              echo "::error title=Xato bosqich::${names[$i]}"
+              {
+                echo
+                echo "### ❌ Xato yuz bergan bosqich: ${names[$i]}"
+                if [ -n "${logs[$i]}" ] && [ -f "$RUNNER_TEMP/logs/${logs[$i]}" ]; then
+                  echo
+                  echo "Logning oxirgi qismi:"
+                  echo
+                  echo '```'
+                  tail -n 80 "$RUNNER_TEMP/logs/${logs[$i]}"
+                  echo
+                  echo '```'
+                fi
+              } >> "$GITHUB_STEP_SUMMARY"
+              break
+            fi
+          done
+
+  instrumented:
+    name: Instrumented testlar (emulyator)
+    if: ${{ inputs.run_instrumented }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Eng so'nggi kodni yuklash
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: JDK 17 o'rnatish
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Gradle 8.7 o'rnatish
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: KVM ni yoqish
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Emulyatorda testlarni ishga tushirish
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 33
+          arch: x86_64
+          disable-animations: true
+          script: gradle connectedDebugAndroidTest --stacktrace
+
+      - name: Instrumented test hisobotlarini yuklash
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kage-ai-instrumented-test-reports
+          path: app/build/reports/androidTests
+          if-no-files-found: ignore
+          retention-days: 14
