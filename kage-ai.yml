@@ -1,0 +1,605 @@
+# KAGE AI: bitta fayl. Birinchi ishga tushganda butun loyihani (barcha papka va fayllarni)
+# repozitoriyaga yozadi va commit qiladi, keyin Debug APK yig'adi.
+# Keyingi ishga tushishlarda faqat APK yig'adi.
+name: KAGE AI Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Kodni yuklash
+        uses: actions/checkout@v4
+
+      - name: Loyiha fayllarini yaratish (faqat birinchi marta)
+        if: hashFiles('app/build.gradle.kts') == ''
+        run: |
+          set -e
+          cat > ".gitignore" <<'KAGE_EOF_1'
+          *.iml
+          .gradle/
+          build/
+          local.properties
+          .idea/
+          .DS_Store
+          captures/
+          .externalNativeBuild/
+          .cxx/
+          *.apk
+          *.aab
+          *.jks
+          *.keystore
+          KAGE_EOF_1
+          cat > "README.md" <<'KAGE_EOF_2'
+          # KAGE AI
+
+          Android uchun virtual AI yordamchi.
+
+          **Joriy holat: 1-bosqich (skelet).** Faqat asosiy ilova ishlaydi.
+          `ai`, `memory`, `voice`, `character`, `overlay` papkalari keyingi bosqichlar uchun
+          tayyorlangan joylar (hozircha faqat README ichida).
+
+          - Kotlin + Jetpack Compose
+          - Clean Architecture + MVVM (qo'lda DI)
+          - minSdk 24, targetSdk 34
+          - Debug APK GitHub Actions orqali yig'iladi (`.github/workflows/build-apk.yml`)
+
+          Tuzilma: `docs/ARCHITECTURE.md`
+          KAGE_EOF_2
+          mkdir -p "app"
+          cat > "app/build.gradle.kts" <<'KAGE_EOF_3'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+
+          android {
+              namespace = "com.kageai.app"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.kageai.app"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "0.1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+
+              buildFeatures {
+                  compose = true
+                  buildConfig = true
+              }
+          }
+
+          dependencies {
+              val composeBom = platform("androidx.compose:compose-bom:2024.09.00")
+              implementation(composeBom)
+
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.activity:activity-compose:1.9.2")
+              implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.6")
+              implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.6")
+
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.foundation:foundation")
+              implementation("androidx.compose.material3:material3")
+          }
+          KAGE_EOF_3
+          mkdir -p "app/src/main"
+          cat > "app/src/main/AndroidManifest.xml" <<'KAGE_EOF_4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:name=".KageApp"
+                  android:allowBackup="false"
+                  android:icon="@drawable/ic_launcher"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.KageAi">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+              </application>
+
+          </manifest>
+          KAGE_EOF_4
+          mkdir -p "app/src/main/java/com/kageai/app"
+          cat > "app/src/main/java/com/kageai/app/KageApp.kt" <<'KAGE_EOF_5'
+          package com.kageai.app
+
+          import android.app.Application
+          import com.kageai.app.di.AppContainer
+
+          class KageApp : Application() {
+
+              lateinit var container: AppContainer
+                  private set
+
+              override fun onCreate() {
+                  super.onCreate()
+                  container = AppContainer()
+              }
+          }
+          KAGE_EOF_5
+          mkdir -p "app/src/main/java/com/kageai/app"
+          cat > "app/src/main/java/com/kageai/app/MainActivity.kt" <<'KAGE_EOF_6'
+          package com.kageai.app
+
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.activity.viewModels
+          import com.kageai.app.presentation.home.HomeScreen
+          import com.kageai.app.presentation.home.HomeViewModel
+          import com.kageai.app.presentation.theme.KageTheme
+
+          class MainActivity : ComponentActivity() {
+
+              private val homeViewModel: HomeViewModel by viewModels {
+                  (application as KageApp).container.homeViewModelFactory()
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContent {
+                      KageTheme {
+                          HomeScreen(viewModel = homeViewModel)
+                      }
+                  }
+              }
+          }
+          KAGE_EOF_6
+          mkdir -p "app/src/main/java/com/kageai/app/ai"
+          cat > "app/src/main/java/com/kageai/app/ai/README.md" <<'KAGE_EOF_7'
+          # ai/ — AI dvigatellari
+
+          Reja: `AiProvider` interfeysi, `GeminiProvider` (2-bosqich), keyin Groq/OpenRouter,
+          lokal dvigatel (LiteRT-LM / llama.cpp, 7-bosqich) va `EngineRouter`.
+          Hozircha bo'sh.
+          KAGE_EOF_7
+          mkdir -p "app/src/main/java/com/kageai/app/character"
+          cat > "app/src/main/java/com/kageai/app/character/README.md" <<'KAGE_EOF_8'
+          # character/ — qahramonlar
+
+          Reja (4 va 8-bosqich): character pack formati (JSON manifest + rasm/animatsiya),
+          galereya, keyin Lottie/Rive. Faqat o'zimiz yaratgan yoki ochiq litsenziyali grafika.
+          Hozircha bo'sh.
+          KAGE_EOF_8
+          mkdir -p "app/src/main/java/com/kageai/app/data/repository"
+          cat > "app/src/main/java/com/kageai/app/data/repository/AppInfoRepositoryImpl.kt" <<'KAGE_EOF_9'
+          package com.kageai.app.data.repository
+
+          import android.os.Build
+          import com.kageai.app.BuildConfig
+          import com.kageai.app.domain.model.AppStatus
+          import com.kageai.app.domain.repository.AppInfoRepository
+
+          class AppInfoRepositoryImpl : AppInfoRepository {
+
+              override fun getAppStatus(): AppStatus = AppStatus(
+                  appName = "KAGE AI",
+                  versionName = BuildConfig.VERSION_NAME,
+                  androidRelease = Build.VERSION.RELEASE,
+                  sdkInt = Build.VERSION.SDK_INT
+              )
+          }
+          KAGE_EOF_9
+          mkdir -p "app/src/main/java/com/kageai/app/di"
+          cat > "app/src/main/java/com/kageai/app/di/AppContainer.kt" <<'KAGE_EOF_10'
+          package com.kageai.app.di
+
+          import com.kageai.app.data.repository.AppInfoRepositoryImpl
+          import com.kageai.app.domain.repository.AppInfoRepository
+          import com.kageai.app.domain.usecase.GetAppStatusUseCase
+          import com.kageai.app.presentation.home.HomeViewModelFactory
+
+          /**
+           * Qo'lda yozilgan oddiy DI konteyner.
+           * Keyingi bosqichlarda kerak bo'lsa Hilt'ga almashtiriladi.
+           */
+          class AppContainer {
+
+              private val appInfoRepository: AppInfoRepository = AppInfoRepositoryImpl()
+
+              private val getAppStatusUseCase = GetAppStatusUseCase(appInfoRepository)
+
+              fun homeViewModelFactory(): HomeViewModelFactory =
+                  HomeViewModelFactory(getAppStatusUseCase)
+          }
+          KAGE_EOF_10
+          mkdir -p "app/src/main/java/com/kageai/app/domain/model"
+          cat > "app/src/main/java/com/kageai/app/domain/model/AppStatus.kt" <<'KAGE_EOF_11'
+          package com.kageai.app.domain.model
+
+          data class AppStatus(
+              val appName: String,
+              val versionName: String,
+              val androidRelease: String,
+              val sdkInt: Int
+          )
+          KAGE_EOF_11
+          mkdir -p "app/src/main/java/com/kageai/app/domain/repository"
+          cat > "app/src/main/java/com/kageai/app/domain/repository/AppInfoRepository.kt" <<'KAGE_EOF_12'
+          package com.kageai.app.domain.repository
+
+          import com.kageai.app.domain.model.AppStatus
+
+          interface AppInfoRepository {
+              fun getAppStatus(): AppStatus
+          }
+          KAGE_EOF_12
+          mkdir -p "app/src/main/java/com/kageai/app/domain/usecase"
+          cat > "app/src/main/java/com/kageai/app/domain/usecase/GetAppStatusUseCase.kt" <<'KAGE_EOF_13'
+          package com.kageai.app.domain.usecase
+
+          import com.kageai.app.domain.model.AppStatus
+          import com.kageai.app.domain.repository.AppInfoRepository
+
+          class GetAppStatusUseCase(
+              private val repository: AppInfoRepository
+          ) {
+              operator fun invoke(): AppStatus = repository.getAppStatus()
+          }
+          KAGE_EOF_13
+          mkdir -p "app/src/main/java/com/kageai/app/memory"
+          cat > "app/src/main/java/com/kageai/app/memory/README.md" <<'KAGE_EOF_14'
+          # memory/ — xotira tizimi
+
+          Reja (5-bosqich): suhbat tarixi, foydalanuvchi faktlari, xulosalar (Room + qidiruv).
+          Hozircha bo'sh.
+          KAGE_EOF_14
+          mkdir -p "app/src/main/java/com/kageai/app/overlay"
+          cat > "app/src/main/java/com/kageai/app/overlay/README.md" <<'KAGE_EOF_15'
+          # overlay/ — boshqa ilovalar ustidagi qahramon
+
+          Reja (3-bosqich): Foreground Service (`specialUse`), WindowManager + ComposeView,
+          ruxsat oqimi, Android 13–15 cheklovlariga moslik.
+          Hozircha bo'sh.
+          KAGE_EOF_15
+          mkdir -p "app/src/main/java/com/kageai/app/presentation/home"
+          cat > "app/src/main/java/com/kageai/app/presentation/home/HomeScreen.kt" <<'KAGE_EOF_16'
+          package com.kageai.app.presentation.home
+
+          import androidx.compose.foundation.layout.Arrangement
+          import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.Spacer
+          import androidx.compose.foundation.layout.fillMaxSize
+          import androidx.compose.foundation.layout.fillMaxWidth
+          import androidx.compose.foundation.layout.height
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.material3.Card
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.Scaffold
+          import androidx.compose.material3.Text
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.getValue
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.res.stringResource
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+          import androidx.lifecycle.compose.collectAsStateWithLifecycle
+          import com.kageai.app.R
+          import com.kageai.app.domain.model.AppStatus
+
+          @Composable
+          fun HomeScreen(viewModel: HomeViewModel) {
+              val state by viewModel.uiState.collectAsStateWithLifecycle()
+              HomeContent(state = state)
+          }
+
+          @Composable
+          private fun HomeContent(state: HomeUiState) {
+              Scaffold { padding ->
+                  Column(
+                      modifier = Modifier
+                          .fillMaxSize()
+                          .padding(padding)
+                          .padding(24.dp),
+                      verticalArrangement = Arrangement.Center,
+                      horizontalAlignment = Alignment.CenterHorizontally
+                  ) {
+                      Text(
+                          text = stringResource(R.string.home_title),
+                          style = MaterialTheme.typography.displayMedium,
+                          fontWeight = FontWeight.Bold,
+                          color = MaterialTheme.colorScheme.primary
+                      )
+                      Text(
+                          text = stringResource(R.string.home_subtitle),
+                          style = MaterialTheme.typography.titleMedium
+                      )
+                      Spacer(modifier = Modifier.height(32.dp))
+                      state.status?.let { StatusCard(it) }
+                  }
+              }
+          }
+
+          @Composable
+          private fun StatusCard(status: AppStatus) {
+              Card(modifier = Modifier.fillMaxWidth()) {
+                  Column(modifier = Modifier.padding(16.dp)) {
+                      Text(
+                          text = stringResource(R.string.status_heading),
+                          style = MaterialTheme.typography.titleMedium,
+                          fontWeight = FontWeight.Bold
+                      )
+                      Spacer(modifier = Modifier.height(12.dp))
+                      StatusRow(
+                          label = stringResource(R.string.label_version),
+                          value = status.versionName
+                      )
+                      StatusRow(
+                          label = stringResource(R.string.label_android),
+                          value = "${status.androidRelease} (API ${status.sdkInt})"
+                      )
+                      StatusRow(
+                          label = stringResource(R.string.label_stage),
+                          value = stringResource(R.string.value_stage)
+                      )
+                  }
+              }
+          }
+
+          @Composable
+          private fun StatusRow(label: String, value: String) {
+              Row(
+                  modifier = Modifier
+                      .fillMaxWidth()
+                      .padding(vertical = 4.dp),
+                  horizontalArrangement = Arrangement.SpaceBetween
+              ) {
+                  Text(text = label, style = MaterialTheme.typography.bodyMedium)
+                  Text(
+                      text = value,
+                      style = MaterialTheme.typography.bodyMedium,
+                      fontWeight = FontWeight.Medium
+                  )
+              }
+          }
+          KAGE_EOF_16
+          mkdir -p "app/src/main/java/com/kageai/app/presentation/home"
+          cat > "app/src/main/java/com/kageai/app/presentation/home/HomeUiState.kt" <<'KAGE_EOF_17'
+          package com.kageai.app.presentation.home
+
+          import com.kageai.app.domain.model.AppStatus
+
+          data class HomeUiState(
+              val status: AppStatus? = null
+          )
+          KAGE_EOF_17
+          mkdir -p "app/src/main/java/com/kageai/app/presentation/home"
+          cat > "app/src/main/java/com/kageai/app/presentation/home/HomeViewModel.kt" <<'KAGE_EOF_18'
+          package com.kageai.app.presentation.home
+
+          import androidx.lifecycle.ViewModel
+          import com.kageai.app.domain.usecase.GetAppStatusUseCase
+          import kotlinx.coroutines.flow.MutableStateFlow
+          import kotlinx.coroutines.flow.StateFlow
+          import kotlinx.coroutines.flow.asStateFlow
+
+          class HomeViewModel(
+              getAppStatus: GetAppStatusUseCase
+          ) : ViewModel() {
+
+              private val _uiState = MutableStateFlow(HomeUiState(status = getAppStatus()))
+              val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
+          }
+          KAGE_EOF_18
+          mkdir -p "app/src/main/java/com/kageai/app/presentation/home"
+          cat > "app/src/main/java/com/kageai/app/presentation/home/HomeViewModelFactory.kt" <<'KAGE_EOF_19'
+          package com.kageai.app.presentation.home
+
+          import androidx.lifecycle.ViewModel
+          import androidx.lifecycle.ViewModelProvider
+          import com.kageai.app.domain.usecase.GetAppStatusUseCase
+
+          class HomeViewModelFactory(
+              private val getAppStatus: GetAppStatusUseCase
+          ) : ViewModelProvider.Factory {
+
+              @Suppress("UNCHECKED_CAST")
+              override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                  return HomeViewModel(getAppStatus) as T
+              }
+          }
+          KAGE_EOF_19
+          mkdir -p "app/src/main/java/com/kageai/app/presentation/theme"
+          cat > "app/src/main/java/com/kageai/app/presentation/theme/Theme.kt" <<'KAGE_EOF_20'
+          package com.kageai.app.presentation.theme
+
+          import androidx.compose.foundation.isSystemInDarkTheme
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.darkColorScheme
+          import androidx.compose.material3.lightColorScheme
+          import androidx.compose.runtime.Composable
+          import androidx.compose.ui.graphics.Color
+
+          private val LightColors = lightColorScheme(
+              primary = Color(0xFF4F46E5)
+          )
+
+          private val DarkColors = darkColorScheme(
+              primary = Color(0xFF9FA8FF)
+          )
+
+          @Composable
+          fun KageTheme(
+              darkTheme: Boolean = isSystemInDarkTheme(),
+              content: @Composable () -> Unit
+          ) {
+              MaterialTheme(
+                  colorScheme = if (darkTheme) DarkColors else LightColors,
+                  content = content
+              )
+          }
+          KAGE_EOF_20
+          mkdir -p "app/src/main/java/com/kageai/app/voice"
+          cat > "app/src/main/java/com/kageai/app/voice/README.md" <<'KAGE_EOF_21'
+          # voice/ — ovozli suhbat
+
+          Reja (6-bosqich): STT (tizim, keyin Vosk) va TTS (tizim dvigateli). O'zbek tili alohida sinaladi.
+          Hozircha bo'sh.
+          KAGE_EOF_21
+          mkdir -p "app/src/main/res/drawable"
+          cat > "app/src/main/res/drawable/ic_launcher.xml" <<'KAGE_EOF_22'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+
+              <path
+                  android:fillColor="#4F46E5"
+                  android:pathData="M54,54m-48,0a48,48 0,1 1,96 0a48,48 0,1 1,-96 0" />
+
+              <path
+                  android:strokeColor="#FFFFFF"
+                  android:strokeWidth="9"
+                  android:strokeLineCap="round"
+                  android:strokeLineJoin="round"
+                  android:pathData="M38,32 L38,76 M72,32 L38,56 L72,76" />
+
+          </vector>
+          KAGE_EOF_22
+          mkdir -p "app/src/main/res/values"
+          cat > "app/src/main/res/values/strings.xml" <<'KAGE_EOF_23'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">KAGE AI</string>
+              <string name="home_title">KAGE AI</string>
+              <string name="home_subtitle">Virtual AI yordamchi</string>
+              <string name="status_heading">Ilova holati</string>
+              <string name="label_version">Versiya</string>
+              <string name="label_android">Android</string>
+              <string name="label_stage">Bosqich</string>
+              <string name="value_stage">1 — skelet tayyor</string>
+          </resources>
+          KAGE_EOF_23
+          mkdir -p "app/src/main/res/values"
+          cat > "app/src/main/res/values/themes.xml" <<'KAGE_EOF_24'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.KageAi" parent="android:Theme.DeviceDefault.NoActionBar" />
+          </resources>
+          KAGE_EOF_24
+          cat > "build.gradle.kts" <<'KAGE_EOF_25'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.20" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.20" apply false
+          }
+          KAGE_EOF_25
+          mkdir -p "docs"
+          cat > "docs/ARCHITECTURE.md" <<'KAGE_EOF_26'
+          # KAGE AI tuzilmasi
+
+          Bitta modul (`app`), ichida paketlar vazifasiga qarab ajratilgan:
+
+          | Papka (paket) | Vazifa | Holat |
+          |---|---|---|
+          | `KageApp.kt`, `MainActivity.kt` | Ilovaning kirish nuqtasi | Tayyor (1-bosqich) |
+          | `di/` | Qo'lda DI konteyner | Tayyor |
+          | `domain/` | Modellar, repository interfeyslari, use-case'lar | Tayyor |
+          | `data/` | Repository implementatsiyalari | Tayyor |
+          | `presentation/` | Compose ekranlar, ViewModel, tema | Tayyor |
+          | `ai/` | AiProvider, Gemini, lokal AI | 2 va 7-bosqich |
+          | `memory/` | Suhbat tarixi va xotira | 5-bosqich |
+          | `voice/` | STT va TTS | 6-bosqich |
+          | `character/` | Qahramonlar galereyasi va pack'lar | 4 va 8-bosqich |
+          | `overlay/` | Floating servis va overlay oynasi | 3-bosqich |
+
+          Bosqichlar: 1 skelet, 2 chat+Gemini, 3 overlay, 4 galereya, 5 xotira, 6 ovoz, 7 lokal AI, 8 animatsiya.
+          KAGE_EOF_26
+          cat > "gradle.properties" <<'KAGE_EOF_27'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          org.gradle.caching=true
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          KAGE_EOF_27
+          cat > "settings.gradle.kts" <<'KAGE_EOF_28'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = "KageAI"
+          include(":app")
+          KAGE_EOF_28
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "KAGE AI: 1-bosqich skeleti"
+          git push origin HEAD:"${GITHUB_REF_NAME}"
+
+      - name: JDK 17 o'rnatish
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Gradle 8.7 o'rnatish
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Debug APK yig'ish
+        run: gradle assembleDebug --stacktrace
+
+      - name: APK borligini tekshirish
+        run: ls -lh app/build/outputs/apk/debug/
+
+      - name: APK ni yuklash
+        uses: actions/upload-artifact@v4
+        with:
+          name: kage-ai-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
