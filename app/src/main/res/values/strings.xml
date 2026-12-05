@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">KAGE AI</string>
+    <string name="home_title">KAGE AI</string>
+    <string name="home_subtitle">Virtual AI yordamchi</string>
+    <string name="status_heading">Ilova holati</string>
+    <string name="label_version">Versiya</string>
+    <string name="label_android">Android</string>
+    <string name="label_stage">Bosqich</string>
+    <string name="value_stage">1 — skelet tayyor</string>
+</resources>
