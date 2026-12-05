@@ -1,4 +1,6 @@
 # memory/ — xotira tizimi
 
-Reja (5-bosqich): suhbat tarixi, foydalanuvchi faktlari, xulosalar (Room + qidiruv).
-Hozircha bo'sh.
+Hozir: Room bazasi (`KageDatabase`, `ChatDao`, `ConversationEntity`, `MessageEntity`) —
+suhbatlar va xabarlar (2-bosqich, tayyor).
+
+Keyingi (5-bosqich): foydalanuvchi faktlari va suhbat xulosalari.

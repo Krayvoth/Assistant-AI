@@ -8,8 +8,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -24,13 +26,28 @@ import com.kageai.app.R
 import com.kageai.app.domain.model.AppStatus
 
 @Composable
-fun HomeScreen(viewModel: HomeViewModel) {
+fun HomeScreen(
+    viewModel: HomeViewModel,
+    onOpenChat: () -> Unit,
+    onOpenHistory: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    HomeContent(state = state)
+    HomeContent(
+        state = state,
+        onOpenChat = onOpenChat,
+        onOpenHistory = onOpenHistory,
+        onOpenSettings = onOpenSettings
+    )
 }
 
 @Composable
-private fun HomeContent(state: HomeUiState) {
+private fun HomeContent(
+    state: HomeUiState,
+    onOpenChat: () -> Unit,
+    onOpenHistory: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
     Scaffold { padding ->
         Column(
             modifier = Modifier
@@ -52,6 +69,18 @@ private fun HomeContent(state: HomeUiState) {
             )
             Spacer(modifier = Modifier.height(32.dp))
             state.status?.let { StatusCard(it) }
+            Spacer(modifier = Modifier.height(24.dp))
+            Button(onClick = onOpenChat, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.btn_open_chat))
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedButton(onClick = onOpenHistory, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.btn_open_history))
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedButton(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.btn_open_settings))
+            }
         }
     }
 }

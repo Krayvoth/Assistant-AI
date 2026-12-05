@@ -1,5 +1,6 @@
 # ai/ — AI dvigatellari
 
-Reja: `AiProvider` interfeysi, `GeminiProvider` (2-bosqich), keyin Groq/OpenRouter,
-lokal dvigatel (LiteRT-LM / llama.cpp, 7-bosqich) va `EngineRouter`.
-Hozircha bo'sh.
+- `api/` — `AiProvider` interfeysi va umumiy tiplar (`AiError`, `AiOutcome`).
+- `gemini/` — Gemini REST provayderi (2-bosqich, tayyor).
+
+Keyingi: Groq/OpenRouter (`ai/groq`, `ai/openrouter`) va lokal dvigatel (7-bosqich).

@@ -1,11 +1,78 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">KAGE AI</string>
+
+    <!-- Bosh ekran -->
     <string name="home_title">KAGE AI</string>
     <string name="home_subtitle">Virtual AI yordamchi</string>
     <string name="status_heading">Ilova holati</string>
     <string name="label_version">Versiya</string>
     <string name="label_android">Android</string>
     <string name="label_stage">Bosqich</string>
-    <string name="value_stage">1 — skelet tayyor</string>
+    <string name="value_stage">2 — AI chat tayyor</string>
+    <string name="btn_open_chat">Chat</string>
+    <string name="btn_open_history">Suhbatlar tarixi</string>
+    <string name="btn_open_settings">Sozlamalar</string>
+
+    <!-- Umumiy -->
+    <string name="common_back">←</string>
+    <string name="common_cancel">Bekor qilish</string>
+    <string name="common_delete">O’chirish</string>
+
+    <!-- Chat -->
+    <string name="chat_title">Chat</string>
+    <string name="chat_new">Yangi</string>
+    <string name="chat_history">Tarix</string>
+    <string name="chat_empty">Salom! Savolingizni yozing.</string>
+    <string name="chat_input_hint">Xabar yozing…</string>
+    <string name="chat_send">Yuborish</string>
+    <string name="chat_thinking">KAGE AI yozmoqda…</string>
+    <string name="chat_retry">Qayta urinish</string>
+    <string name="chat_open_settings">Sozlamalar</string>
+
+    <!-- Tarix -->
+    <string name="history_title">Suhbatlar tarixi</string>
+    <string name="history_empty">Hozircha suhbat yo’q.</string>
+    <string name="history_new">Yangi suhbat</string>
+    <string name="history_delete_title">Suhbatni o’chirasizmi?</string>
+    <string name="history_delete_text">Bu suhbat va uning barcha xabarlari qurilmadan o’chiriladi.</string>
+
+    <!-- Sozlamalar -->
+    <string name="settings_title">Sozlamalar</string>
+    <string name="settings_key_section">Gemini API kaliti</string>
+    <string name="settings_key_missing">Kalit kiritilmagan</string>
+    <string name="settings_key_saved">Kalit saqlangan: %1$s</string>
+    <string name="settings_key_input_label">API kalit</string>
+    <string name="settings_get_key">Kalitni aistudio.google.com/apikey sahifasida bepul yaratishingiz mumkin.</string>
+    <string name="settings_btn_save">Tekshirish va saqlash</string>
+    <string name="settings_btn_check">Saqlangan kalitni tekshirish</string>
+    <string name="settings_btn_delete">Kalitni o’chirish</string>
+    <string name="settings_model_section">Model</string>
+    <string name="settings_model_label">Model nomi</string>
+    <string name="settings_model_hint">Model eskirsa, shu yerda yangisini yozing (masalan, gemini-3.5-flash-lite).</string>
+    <string name="settings_btn_model_save">Modelni saqlash</string>
+    <string name="settings_privacy">Kalit faqat shu qurilmada, Android Keystore bilan shifrlangan holda saqlanadi va faqat Google Gemini serveriga yuboriladi. Suhbat matni faqat AI javobi uchun Google’ga yuboriladi.</string>
+
+    <!-- Sozlamalar xabarlari -->
+    <string name="msg_key_saved">Kalit tekshirildi va saqlandi.</string>
+    <string name="msg_key_valid">Kalit ishlayapti.</string>
+    <string name="msg_key_deleted">Kalit o’chirildi.</string>
+    <string name="msg_model_saved">Model saqlandi.</string>
+    <string name="msg_model_invalid">Model nomi noto’g’ri. Faqat harf, raqam, nuqta, chiziq ishlating.</string>
+
+    <!-- Xatolar -->
+    <string name="err_no_key">API kalit kiritilmagan. Sozlamalarda kalitni kiriting.</string>
+    <string name="err_no_internet">Internet yo’q. Aloqani tekshirib, qayta urinib ko’ring.</string>
+    <string name="err_network">Tarmoq xatosi. Birozdan keyin qayta urinib ko’ring.</string>
+    <string name="err_timeout">Javob kechikdi. Qayta urinib ko’ring.</string>
+    <string name="err_invalid_key">API kalit noto’g’ri yoki muddati tugagan. Sozlamalarda tekshiring.</string>
+    <string name="err_permission">Kalitga bu so’rov uchun ruxsat yo’q (hudud yoki kalit cheklovi bo’lishi mumkin).</string>
+    <string name="err_rate_limited">So’rovlar limiti tugadi. Birozdan keyin urinib ko’ring.</string>
+    <string name="err_model_not_found">Model topilmadi. Sozlamalarda model nomini tekshiring.</string>
+    <string name="err_blocked">Javob xavfsizlik filtri tufayli bloklandi. Savolni boshqacha yozib ko’ring.</string>
+    <string name="err_empty">AI bo’sh javob qaytardi. Qayta urinib ko’ring.</string>
+    <string name="err_bad_response">Serverdan noto’g’ri javob keldi.</string>
+    <string name="err_bad_request">So’rov qabul qilinmadi.</string>
+    <string name="err_server">Gemini serverida xatolik (%1$d). Birozdan keyin urinib ko’ring.</string>
+    <string name="err_unknown">Kutilmagan xatolik yuz berdi.</string>
 </resources>

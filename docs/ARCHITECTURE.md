@@ -2,17 +2,41 @@
 
 Bitta modul (`app`), ichida paketlar vazifasiga qarab ajratilgan:
 
-| Papka (paket) | Vazifa | Holat |
+| Paket | Vazifa | Holat |
 |---|---|---|
-| `KageApp.kt`, `MainActivity.kt` | Ilovaning kirish nuqtasi | Tayyor (1-bosqich) |
-| `di/` | Qo'lda DI konteyner | Tayyor |
-| `domain/` | Modellar, repository interfeyslari, use-case'lar | Tayyor |
-| `data/` | Repository implementatsiyalari | Tayyor |
-| `presentation/` | Compose ekranlar, ViewModel, tema | Tayyor |
-| `ai/` | AiProvider, Gemini, lokal AI | 2 va 7-bosqich |
-| `memory/` | Suhbat tarixi va xotira | 5-bosqich |
-| `voice/` | STT va TTS | 6-bosqich |
-| `character/` | Qahramonlar galereyasi va pack'lar | 4 va 8-bosqich |
-| `overlay/` | Floating servis va overlay oynasi | 3-bosqich |
+| `KageApp.kt`, `MainActivity.kt` | Kirish nuqtasi | Tayyor |
+| `di/` | Qo'lda DI konteyner (`AppContainer`) | Tayyor |
+| `domain/` | Modellar, repository interfeyslari, use-case'lar, `ContextWindow` | Tayyor |
+| `data/` | Repository implementatsiyalari, Keystore, tarmoq tekshiruvi | Tayyor |
+| `ai/api` | `AiProvider` interfeysi va umumiy tiplar (`AiError`, `AiOutcome`) | Tayyor (2-bosqich) |
+| `ai/gemini` | `GeminiProvider` (REST, `HttpURLConnection`) | Tayyor (2-bosqich) |
+| `memory/` | Room: suhbatlar va xabarlar bazasi | Tayyor (2-bosqich) |
+| `presentation/` | Compose ekranlar: bosh, chat, tarix, sozlamalar | Tayyor |
+| `voice/`, `character/`, `overlay/` | Keyingi bosqichlar | Bo'sh |
 
-Bosqichlar: 1 skelet, 2 chat+Gemini, 3 overlay, 4 galereya, 5 xotira, 6 ovoz, 7 lokal AI, 8 animatsiya.
+## Qatlamlar va bog'liqlik yo'nalishi
+
+```
+presentation  ->  domain  <-  data  ->  ai, memory
+```
+
+- `presentation` faqat use-case'larni biladi (Room yoki HTTP'ni bilmaydi).
+- `domain` Android'ga bog'liq emas (faqat `ai.api` dagi umumiy tiplar ishlatiladi).
+- `data` interfeyslarni amalga oshiradi va `ai`, `memory`ni bog'laydi.
+
+## Yangi AI provayder qo'shish (Groq, OpenRouter)
+
+1. `ai/<nom>/` ichida `AiProvider` interfeysini amalga oshiring.
+2. `AppContainer`da `aiProvider` o'rniga yangisini (yoki tanlovchini) bering.
+3. Kalit saqlash va chat qismlari o'zgarmaydi.
+
+## Kontekst nazorati
+
+`domain/chat/ContextWindow` AI'ga faqat oxirgi 20 ta xabar va ~12 000 belgigacha
+bo'lgan qismni yuboradi. Suhbat foydalanuvchi xabaridan boshlanadi.
+
+## Ma'lumotlar bazasi migratsiyasi
+
+- `KageDatabase` versiyasi: 1. `exportSchema = true`, sxemalar `app/schemas/` ichiga yoziladi.
+- Sxema o'zgarsa: `version` ni oshiring, `KageDatabase.MIGRATIONS` ga `Migration(from, to)` qo'shing.
+  `fallbackToDestructiveMigration()` ishlatilmaydi, shuning uchun tarix yo'qolmaydi.
